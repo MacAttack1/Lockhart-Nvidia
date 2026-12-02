@@ -16,6 +16,7 @@
 #include "../../common/xboxpaths.h"
 #include "vsh.h"
 #include "rect_gs.h"
+#include "../../common/xtexture_d3d.h"
 #include <d3d12.h>
 #include <dxgi1_2.h>
 #include <dxgi1_4.h>
@@ -2386,8 +2387,12 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
 
 // device #25 GetResourceAllocationInfo(visibleMask, count, descs) -> struct (Xbox ABI: the
 // result pointer comes first, then the device). The game sizes and aligns its own memory with
-// this before placing resources there (#133), so the answer must be the PC one - computed the
-// same way #133 will create the resource (Xbox-only flag bits dropped; buffers cross-adapter).
+// this before placing resources there (#133), and sizes its texture streaming with it: the
+// table at game+0x9c3e1d0 holds each texture's size from here (game+0x1451fb7d0 via
+// game+0x140343e80), and DirectStorage reads of those sizes must cover whole compression blocks
+// of the packs, which were cut at console sizes (assert at game+0x4ffd879 otherwise). So the
+// answer is the console's (console_footprint); PC's is the fallback for what has no console
+// layout (computed the same way #133 will create the resource).
 UINT subresource_count(const D3D12_RESOURCE_DESC& d) {
     if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 1;
     UINT mips = d.MipLevels ? d.MipLevels : 1;
@@ -2404,9 +2409,88 @@ D3D12_RESOURCE_DESC pc_resource_desc(const D3D12_RESOURCE_DESC& x) {
         pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
     return pc;
 }
+// The console's answer for one description (VIctory resource::footprint): textures their
+// console layout (xtexture.h) rounded to its alignment; buffers their width in 64 KB; other
+// textures (formats without a layout) every mip of every slice and sample, packed, in 64 KB.
+// False if there is no answer.
+bool console_footprint(const D3D12_RESOURCE_DESC& d, D3D12_RESOURCE_ALLOCATION_INFO& out, uint32_t* swizzle) {
+    if (swizzle) *swizzle = ~0u;
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        lh::xtex::Texture t;
+        if (lh::console_texture(d, t)) {
+            const UINT64 a = d.Alignment > t.alignment ? d.Alignment : t.alignment;
+            if (!a || (a & (a - 1))) return false;
+            out.Alignment = a;
+            out.SizeInBytes = (t.size + a - 1) / a * a;
+            if (swizzle) *swizzle = t.planes[0].layout.desc.swizzle;
+            return true;
+        }
+    }
+    UINT64 bytes = 0;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        bytes = d.Width;
+    } else {
+        lh::xtex::Format f;
+        if (!lh::xtex::format((uint32_t)d.Format, f)) return false;
+        const bool is3d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        const UINT64 depth = is3d ? d.DepthOrArraySize : 1, slices = is3d ? 1 : d.DepthOrArraySize;
+        UINT mips = d.MipLevels;
+        if (!mips) {
+            UINT64 big = d.Width > d.Height ? d.Width : d.Height;
+            if (depth > big) big = depth;
+            while (big) { mips++; big >>= 1; }
+        }
+        for (UINT m = 0; m < mips && m < 64; m++) {
+            const UINT64 w = (((d.Width >> m) ? (d.Width >> m) : 1) + f.block - 1) / f.block;
+            const UINT64 h = ((((UINT64)d.Height >> m) ? ((UINT64)d.Height >> m) : 1) + f.block - 1) / f.block;
+            const UINT64 z = (depth >> m) ? (depth >> m) : 1;
+            bytes += w * h * z * f.bytes;
+        }
+        bytes *= slices * (d.SampleDesc.Count ? d.SampleDesc.Count : 1);
+    }
+    if (!bytes) return false;
+    const UINT64 minimum = d.SampleDesc.Count > 1 ? (4ull << 20) : 0x10000;
+    const UINT64 a = d.Alignment > minimum ? d.Alignment : minimum;
+    if (a & (a - 1)) return false;
+    out.Alignment = a;
+    out.SizeInBytes = (bytes + 0xFFFF) / 0x10000 * 0x10000;
+    return true;
+}
+
 D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* ret, void* self,
                                                                        UINT, UINT n, const D3D12_RESOURCE_DESC* descs) {
     order_sret(ret, self);
+    // The console's sizes: the game cuts its streaming reads (and the packs their compression
+    // blocks) at these, and lays the texture memory out as the console does. Resources placed
+    // one after another, each at its alignment.
+    {
+        D3D12_RESOURCE_ALLOCATION_INFO total{0, 1};
+        uint32_t sw = ~0u;
+        bool ok = n > 0;
+        for (UINT i = 0; i < n && ok; i++) {
+            D3D12_RESOURCE_ALLOCATION_INFO one;
+            ok = console_footprint(descs[i], one, i == 0 ? &sw : nullptr);
+            if (!ok) break;
+            total.SizeInBytes = (total.SizeInBytes + one.Alignment - 1) / one.Alignment * one.Alignment + one.SizeInBytes;
+            if (one.Alignment > total.Alignment) total.Alignment = one.Alignment;
+        }
+        if (ok) {
+            static volatile LONG clogs = 0;
+            if (InterlockedIncrement(&clogs) <= 30)
+                lh::log("device #25 GetResourceAllocationInfo(%u descs; first: dim %d, %llux%ux%u, mips %u, format %d, layout 0x%x, flags 0x%x, align 0x%llx) -> %llu bytes, align 0x%llx (console layout%s%s)",
+                        n, (int)descs[0].Dimension, descs[0].Width, descs[0].Height, (unsigned)descs[0].DepthOrArraySize,
+                        (unsigned)descs[0].MipLevels, (int)descs[0].Format, (unsigned)descs[0].Layout, (unsigned)descs[0].Flags,
+                        descs[0].Alignment, total.SizeInBytes, total.Alignment, sw != ~0u ? ", " : "",
+                        sw != ~0u ? lh::xtex::sw_name(sw) : "");
+            *ret = total;
+            return ret;
+        }
+        static volatile LONG nologs = 0;
+        if (InterlockedIncrement(&nologs) <= 20)
+            lh::log("device #25: no console layout for dim %d, %llux%ux%u, mips %u, format %d, layout 0x%x, flags 0x%x - PC's answer used",
+                    (int)descs[0].Dimension, descs[0].Width, descs[0].Height, (unsigned)descs[0].DepthOrArraySize,
+                    (unsigned)descs[0].MipLevels, (int)descs[0].Format, (unsigned)descs[0].Layout, (unsigned)descs[0].Flags);
+    }
     ID3D12Device* dev = data<DeviceData>(self)->real;
     std::vector<D3D12_RESOURCE_DESC> pc(n);
     for (UINT i = 0; i < n; i++) pc[i] = pc_resource_desc(descs[i]);

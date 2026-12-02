@@ -34,7 +34,7 @@ Status (see the import map for every function):
 | Storage | `XCRDAPI.dll` | 🟡 factory is a probe |
 | Video | `Bink2Scarlett.dll` | 🟡 the dump's own Bink player (stubs if it cannot load) |
 | Audio | `AcpHal.dll`, `xapu.dll`, `chad.dll` | ❌ next — required at startup |
-| Textures | `xg_xs.dll` | ❌ needed once textures are created |
+| Textures | `xg_xs.dll` | 🟡 console texture layouts (GFX10.3 swizzle modes, mip tails) for sizes, copies and tiling; GPU upload of textures not done yet |
 | Ray tracing | `XboxBvhBuilder.dll` | ❌ will be a no-op on the laptop profile |
 
 Plus `lockhart_xgameruntime.dll`: a logging pass-through to the PC Gaming Runtime. The game loads
@@ -97,3 +97,9 @@ stops generating its stub.
 4. **Graphics** (`d3d12_xs`) — device, command lists, shader translation with a persistent cache.
 5. **Audio, input, video** — playable.
 6. **Laptop tuning** — Series S profile, FSR, frame pacing, stutter hunting.
+
+## License
+
+GPL-3.0-or-later (see `LICENSE`). The console texture layout code (`common/xtexture.h`) is a
+port of VIctory's `victory-formats` texture module (GPL-3.0), which follows AMD's addrlib (MIT,
+notice kept in the file).
