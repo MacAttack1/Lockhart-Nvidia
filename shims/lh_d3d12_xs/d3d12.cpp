@@ -1078,8 +1078,19 @@ uint64_t pc_gpu_address(uint64_t xbox) {
             InterlockedIncrement64(&g_windowAddresses);
             return w->GetGPUVirtualAddress() + offset;
         }
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 20) {
+            MEMORY_BASIC_INFORMATION mb{};
+            VirtualQuery((void*)xbox, &mb, sizeof(mb));
+            lh::log("d3d12: GPU address 0x%llx is in no known resource, and no window: %s (memory: state 0x%lx, type 0x%lx, "
+                    "protect 0x%lx, region %p +0x%llx)", xbox, why ? why : "?", (unsigned long)mb.State, (unsigned long)mb.Type,
+                    (unsigned long)mb.Protect, mb.BaseAddress, (unsigned long long)mb.RegionSize);
+            typedef void(WINAPI * DescribeFn)(const void*, uint64_t);
+            if (auto describe = (DescribeFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartDescribe")) describe((void*)xbox, 0x10000);
+        }
+        return 0;
     }
-    if (!r) {
+    if (!r && !inResource) {
         static volatile LONG n = 0;
         if (InterlockedIncrement(&n) <= 20) lh::log("d3d12: GPU address 0x%llx is not inside any known resource", xbox);
     }
