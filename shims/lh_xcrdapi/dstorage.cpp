@@ -15,11 +15,12 @@
 // File:  #3 Close, #4 GetFileInformation(BY_HANDLE_FILE_INFORMATION*) as on PC.
 // Status array: #3 IsComplete(index) -> bool, #4 GetHResult(index) -> HRESULT as on PC.
 // Request (0x40 bytes, built at game+0x28c99eb):
-//   +0x00 options: low 8 bits = compression format (game sets 1 for compressed data = zlib),
-//                  bit 22 (0x400000) = source is memory instead of a file
-//   +0x08 destination pointer        +0x18 destination size (u32)
+//   +0x00 options: bit 0 zlib, bits 1-4 BCPack BC format, bit 21 page-list destination,
+//                  bit 22 (0x400000) source is memory instead of a file
+//   +0x08 destination pointer (or the page list)   +0x10 offset into the first page (low 16 bits)
+//   +0x18 destination size (u32)
 //   +0x20 source: file object or memory pointer
-//   +0x28 file offset (u64)          +0x30 source size (u32)
+//   +0x28 file offset (u64)          +0x30 source size (u32)   +0x34 size between zlib and BCPack
 //
 // Requests are carried out immediately and synchronously on the calling thread. Every slot not
 // listed here stays a probe: it logs the method number and caller and stops, so nothing is
@@ -27,6 +28,7 @@
 #include "stub_runtime.h"
 #include "probe.h"
 #include "inflate.h"
+#include "../../common/bcpack.h"
 #include "../../common/xboxpaths.h"
 #include <cstdlib>
 #include <vector>
@@ -144,10 +146,53 @@ bool read_at(HANDLE h, uint64_t offset, uint8_t* dst, uint32_t size) {
     return true;
 }
 
+// Request options (VIctory's dstorage module): bit 0 zlib, bits 1-4 BCPack BC format (0 none),
+// bit 21 the destination is a page list, bit 22 the source is memory. Bits 5-20 select further
+// transforms and bit 23 a source in physical pages; the game's packs need neither.
+constexpr uint64_t kZlib = 1, kBcpack = 0xFull << 1, kPageDestination = 1ull << 21;
+
+typedef int(WINAPI* WritePagesFn)(const uint64_t*, uint64_t, const void*, uint64_t);
+WritePagesFn write_pages() {
+    static auto f = (WritePagesFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartWritePages");
+    return f;
+}
+
+volatile LONG g_kindLogs[6] = {};  // raw, zlib, BCPack, zlib + BCPack, page lists, failures
+const char* const kKindNames[4] = {"raw", "zlib", "BCPack", "zlib + BCPack"};
+
+HRESULT fail(const Request& r, HRESULT hr, const char* why) {
+    if (InterlockedIncrement(&g_kindLogs[5]) <= 40)
+        lh::log("dstorage: request failed (%s): options 0x%llx, %s offset 0x%llx, size %u -> size %u (0x%08lX)", why,
+                (unsigned long long)r.options, (r.options & kSourceMemory) ? "memory" : "file", (unsigned long long)r.offset,
+                r.srcSize, r.destSize, (unsigned long)hr);
+    return hr;
+}
+
+// The source bytes: the game's memory, or read from the file into `scratch`.
+HRESULT source_bytes(const Request& r, std::vector<uint8_t>& scratch, const uint8_t*& src) {
+    if (r.options & kSourceMemory) {
+        src = (const uint8_t*)r.source;
+        return S_OK;
+    }
+    FileData* f = data<FileData>(r.source);
+    if (f->handle == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    if (scratch.size() < r.srcSize) scratch.resize(r.srcSize);
+    if (!read_at(f->handle, r.offset, scratch.data(), r.srcSize)) {
+        const DWORD e = GetLastError();
+        if (InterlockedIncrement(&g_errorLogs) <= 20)
+            lh::log("dstorage: read failed %ls @0x%llx size %u (error %lu)", f->path, r.offset, r.srcSize, e);
+        return HRESULT_FROM_WIN32(e ? e : ERROR_HANDLE_EOF);
+    }
+    src = scratch.data();
+    return S_OK;
+}
+
 HRESULT process(const Request& r) {
-    const uint32_t format = (uint32_t)(r.options & 0xFF);
-    const bool fromMemory = (r.options & kSourceMemory) != 0;
     InterlockedIncrement64(&g_requests);
+    const uint64_t o = r.options;
+    const bool zlib = (o & kZlib) != 0, pages = (o & kPageDestination) != 0;
+    const unsigned bc = (unsigned)((o & kBcpack) >> 1);
+    const int kind = (zlib ? 1 : 0) | (bc ? 2 : 0);
     // Diagnostic (gameprobe.h): log every request made while the game reads a shader's bytes.
     static DWORD lazyTls = [] {
         char v[16] = {};
@@ -155,64 +200,83 @@ HRESULT process(const Request& r) {
     }();
     const bool lazy = lazyTls != TLS_OUT_OF_INDEXES && TlsGetValue(lazyTls);
     static volatile LONG lazyLogs = 0;
-    if (lazy && InterlockedIncrement(&lazyLogs) <= 40)
-        lh::log("dstorage request during a shader read: options 0x%llx %s offset 0x%llx size %u -> %p size %u", r.options,
-                fromMemory ? "memory" : "file", r.offset, r.srcSize, r.dest, r.destSize);
-    else if (InterlockedIncrement(&g_requestLogs) <= 12)
-        lh::log("dstorage request: options 0x%llx %s offset 0x%llx size %u -> %p size %u", r.options,
-                fromMemory ? "memory" : "file", r.offset, r.srcSize, r.dest, r.destSize);
-    if (!r.dest || !r.source) return E_INVALIDARG;
+    if ((lazy && InterlockedIncrement(&lazyLogs) <= 40) || InterlockedIncrement(&g_kindLogs[kind]) <= 4 ||
+        (pages && InterlockedIncrement(&g_kindLogs[4]) <= 4))
+        lh::log("dstorage request (%s%s): options 0x%llx %s offset 0x%llx size %u -> %p size %u%s", kKindNames[kind],
+                pages ? ", page list" : "", (unsigned long long)o, (o & kSourceMemory) ? "memory" : "file",
+                (unsigned long long)r.offset, r.srcSize, r.dest, r.destSize, lazy ? " (during a shader read)" : "");
+    if (o & ~(kZlib | kBcpack | kPageDestination | kSourceMemory)) return fail(r, E_NOTIMPL, "unsupported options");
+    if (!r.dest || !r.source) return fail(r, E_INVALIDARG, "no source or destination");
+    if (!zlib && !bc && r.srcSize > r.destSize) return fail(r, E_INVALIDARG, "source larger than destination");
 
-    // Source bytes
-    const uint8_t* src = nullptr;
-    static thread_local std::vector<uint8_t> scratch;
-    if (fromMemory) {
-        src = (const uint8_t*)r.source;
-    } else {
+    // Where the result goes: the destination itself, or a buffer copied to the listed pages.
+    static thread_local std::vector<uint8_t> staged, scratch, middle;
+    uint8_t* out = r.dest;
+    if (pages) {
+        if (staged.size() < r.destSize) staged.resize(r.destSize);
+        out = staged.data();
+    }
+    const size_t outLen = (!zlib && !bc) ? r.srcSize : r.destSize;
+
+    if (!zlib && !bc && !(o & kSourceMemory) && !pages) {
+        // Uncompressed from a file: read straight into the destination.
         FileData* f = data<FileData>(r.source);
-        if (f->handle == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
-        if (format == 0) {  // uncompressed: read straight into the destination
-            uint32_t n = r.srcSize < r.destSize ? r.srcSize : r.destSize;
-            if (!read_at(f->handle, r.offset, r.dest, n)) {
-                HRESULT hr = HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_HANDLE_EOF);
-                if (InterlockedIncrement(&g_errorLogs) <= 20)
-                    lh::log("dstorage: read failed %ls @0x%llx size %u (0x%08lX)", f->path, r.offset, n, (unsigned long)hr);
-                return hr;
+        if (f->handle == INVALID_HANDLE_VALUE) return fail(r, HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "closed file");
+        if (!read_at(f->handle, r.offset, out, r.srcSize)) {
+            const DWORD e = GetLastError();
+            return fail(r, HRESULT_FROM_WIN32(e ? e : ERROR_HANDLE_EOF), "reading");
+        }
+    } else {
+        const uint8_t* src = nullptr;
+        HRESULT hr = source_bytes(r, scratch, src);
+        if (FAILED(hr)) return fail(r, hr, "reading the source");
+        if (!zlib && !bc) {
+            memcpy(out, src, r.srcSize);
+        } else if (zlib && !bc) {
+            size_t written = 0;
+            if (!lh::inflate_any(src, r.srcSize, out, r.destSize, &written))
+                return fail(r, E_DSTORAGE_DECOMPRESSION_ERROR, "zlib");
+        } else {
+            // The console's order: zlib first, then BCPack.
+            const uint8_t* packed = src;
+            size_t packedLen = r.srcSize;
+            if (zlib) {
+                const size_t mid = r.reserved34 ? r.reserved34 : (size_t)r.destSize * 2;
+                if (middle.size() < mid) middle.resize(mid);
+                size_t written = 0;
+                if (!lh::inflate_any(src, r.srcSize, middle.data(), mid, &written))
+                    return fail(r, E_DSTORAGE_DECOMPRESSION_ERROR, "zlib before BCPack");
+                packed = middle.data();
+                packedLen = written;
             }
-            return S_OK;
+            if (const char* why = lh::bcpack::decode(bc, packed, packedLen, out, r.destSize))
+                return fail(r, E_DSTORAGE_DECOMPRESSION_ERROR, why);
         }
-        if (scratch.size() < r.srcSize) scratch.resize(r.srcSize);
-        if (!read_at(f->handle, r.offset, scratch.data(), r.srcSize)) {
-            HRESULT hr = HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_HANDLE_EOF);
-            if (InterlockedIncrement(&g_errorLogs) <= 20)
-                lh::log("dstorage: read failed %ls @0x%llx size %u (0x%08lX)", f->path, r.offset, r.srcSize, (unsigned long)hr);
-            return hr;
-        }
-        src = scratch.data();
     }
 
-    // Decode
-    if (format == 0) {
-        memcpy(r.dest, src, r.srcSize < r.destSize ? r.srcSize : r.destSize);
-        return S_OK;
-    }
-    if (format == 1) {
-        size_t written = 0;
-        if (lh::inflate_any(src, r.srcSize, r.dest, r.destSize, &written)) {
-            if (written != r.destSize && InterlockedIncrement(&g_errorLogs) <= 20)
-                lh::log("dstorage: zlib produced %zu bytes, expected %u", written, r.destSize);
-            return S_OK;
+    if (pages) {
+        // The list is the game's page table for the destination's addresses, one page number per
+        // 64 KB, filled in when the game submitted; a page not known yet is read again for a while.
+        if (!write_pages()) return fail(r, E_NOTIMPL, "xmem.dll has no LockhartWritePages");
+        const uint64_t within = r.reserved10 & 0xFFFF;
+        const uint64_t* list = (const uint64_t*)r.dest;
+        int w = write_pages()(list, within, out, outLen);
+        for (int waited = 0; w == 0 && waited < 1500; waited++) {
+            Sleep(1);
+            w = write_pages()(list, within, out, outLen);
         }
-        if (InterlockedIncrement(&g_errorLogs) <= 20)
-            lh::log("dstorage: zlib decode FAILED (src %u -> dst %u), first bytes %02x %02x %02x %02x %02x %02x %02x %02x",
-                    r.srcSize, r.destSize, src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7]);
-        return E_DSTORAGE_DECOMPRESSION_ERROR;
+        if (w != 1) {
+            static volatile LONG n = 0;
+            if (InterlockedIncrement(&n) <= 10)
+                lh::log("dstorage: page list %p (offset 0x%llx, %u bytes): pages 0x%llx 0x%llx 0x%llx 0x%llx", (const void*)list,
+                        (unsigned long long)within, (unsigned)outLen, (unsigned long long)list[0],
+                        (unsigned long long)(outLen + within > 0x10000 ? list[1] : 0),
+                        (unsigned long long)(outLen + within > 0x20000 ? list[2] : 0),
+                        (unsigned long long)(outLen + within > 0x30000 ? list[3] : 0));
+            return fail(r, E_FAIL, w == 0 ? "a destination page is unknown" : "a destination page could not be written");
+        }
     }
-    static volatile LONG unknown = 0;
-    if (InterlockedIncrement(&unknown) <= 10)
-        lh::log("dstorage: compression format %u not supported yet (src %u -> dst %u), first bytes %02x %02x %02x %02x",
-                format, r.srcSize, r.destSize, src[0], src[1], src[2], src[3]);
-    return E_DSTORAGE_DECOMPRESSION_ERROR;
+    return S_OK;
 }
 
 // ------------------------------------------------------------------ queue

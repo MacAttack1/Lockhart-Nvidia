@@ -32,8 +32,8 @@ from pelib import PE  # noqa: E402
 XBOX = {
     'd3d12_xs.dll':                   ('lh_d3d12_xs',   'Graphics',    'Entry points done; the device is a probe that logs the methods the game needs. Next: real device over PC D3D12, shader translation + cache'),
     'xmem.dll':                       ('lh_xmem',       'Memory',      'Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM'),
-    'XCRDAPI.dll':                    ('lh_xcrdapi',    'Storage',     'Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data'),
-    'xg_xs.dll':                      ('lh_xg_xs',      'Textures',    'Xbox texture tiling info; textures are pre-converted so mostly linear layouts'),
+    'XCRDAPI.dll':                    ('lh_xcrdapi',    'Storage',     'DirectStorage over Win32 reads: zlib, BCPack (common/bcpack.h), page-list destinations'),
+    'xg_xs.dll':                      ('lh_xg_xs',      'Textures',    'Console texture layouts (common/xtexture.h)'),
     'XboxBvhBuilder.dll':             ('lh_xboxbvh',    'Ray tracing', 'Disabled on laptop profile; no-op builds'),
     'amd_fidelityfx_loader_xbox.dll': ('lh_ffx',        'Upscaling',   'Reports no upscaler (documented ffx-api answer). Next: forward to AMD PC FidelityFX DLL'),
     'chad.dll':                       ('lh_chad',       'Audio',       'Next: software DSP'),

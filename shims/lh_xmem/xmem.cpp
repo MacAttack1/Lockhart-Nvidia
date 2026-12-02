@@ -669,6 +669,46 @@ extern "C" BOOL WINAPI lh_LockhartLookup(const void* va, HANDLE* section, uint64
     return TRUE;
 }
 
+// For xcrdapi (DirectStorage requests with a page-list destination, option bit 21): writes `len`
+// bytes of `data` into the physical pages a list names - one PFN per 64 KB, as the game's own
+// page table holds them - starting `offset` bytes into the first, whether or not the pages are
+// mapped anywhere. Each run of consecutive pages of one section is written through one view of
+// its own (the same memory every mapping of those pages shows). 1 written, 0 a page is unknown
+// (not handed out by XMemAllocatePhysicalPages), -1 a view could not be made.
+LH_EXPORT(lh_LockhartWritePages, "LockhartWritePages")
+extern "C" int WINAPI lh_LockhartWritePages(const uint64_t* pages, uint64_t offset, const void* data, uint64_t len) {
+    if (!len) return 1;
+    if (!pages || !data) return 0;
+    Lock l;
+    const uint64_t first = offset / kPage, end = (offset + len + kPage - 1) / kPage;
+    for (uint64_t p = first; p < end; p++) {
+        auto s = g_sections.find(pfn_section(pages[p]));
+        if (s == g_sections.end() || pfn_index(pages[p]) >= s->second.pages) return 0;
+    }
+    const uint8_t* src = (const uint8_t*)data;
+    uint64_t done = 0;
+    for (uint64_t p = first; p < end;) {
+        const uint64_t key = pfn_section(pages[p]);
+        uint64_t q = p + 1;
+        while (q < end && pfn_section(pages[q]) == key && pages[q] == pages[p] + (q - p) * kPfnStep) q++;
+        Section& sec = g_sections[key];
+        uint8_t* v = (uint8_t*)pMapViewOfFile3(sec.handle, GetCurrentProcess(), nullptr, pfn_index(pages[p]) * kPage,
+                                               (q - p) * kPage, 0, PAGE_READWRITE, nullptr, 0);
+        if (!v) {
+            lh::log("xmem: LockhartWritePages: view of section %llu failed (error %lu)", (unsigned long long)key, GetLastError());
+            return -1;
+        }
+        const uint64_t within = p == first ? offset % kPage : 0;
+        uint64_t n = (q - p) * kPage - within;
+        if (n > len - done) n = len - done;
+        memcpy(v + within, src + done, (size_t)n);
+        done += n;
+        UnmapViewOfFile(v);
+        p = q;
+    }
+    return 1;
+}
+
 // Diagnostic (gameprobe.h): which physical page backs `va`, whether that page is still handed
 // out, and every other address it is mapped at.
 extern "C" void WINAPI lh_LockhartAliases(const void* va) {

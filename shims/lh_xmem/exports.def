@@ -14,3 +14,4 @@ EXPORTS
     XMemVirtualAlloc=lh_XMemVirtualAlloc
     LockhartDescribe=lh_LockhartDescribe
     LockhartLookup=lh_LockhartLookup
+    LockhartWritePages=lh_LockhartWritePages

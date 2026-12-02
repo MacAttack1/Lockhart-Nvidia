@@ -18,8 +18,8 @@ Generated from `game_scarlett_master.exe` (build timestamp 0x6AF783D4) by `tools
 | Memory | `xmem.dll` | `shims/lh_xmem` | 12/12 | Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM |
 | Online | `libHttpClient.GDK.dll` | `shims/lh_httpclient` | 38/38 | Offline: every request fails cleanly |
 | Ray tracing | `XboxBvhBuilder.dll` | `shims/lh_xboxbvh` | 7/7 | Disabled on laptop profile; no-op builds |
-| Storage | `XCRDAPI.dll` | `shims/lh_xcrdapi` | 1/1 | Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data |
-| Textures | `xg_xs.dll` | `shims/lh_xg_xs` | 2/2 | console texture layouts (common/xtexture.h) |
+| Storage | `XCRDAPI.dll` | `shims/lh_xcrdapi` | 1/1 | DirectStorage over Win32 reads: zlib, BCPack (common/bcpack.h), page-list destinations |
+| Textures | `xg_xs.dll` | `shims/lh_xg_xs` | 2/2 | Console texture layouts (common/xtexture.h) |
 | Upscaling | `amd_fidelityfx_loader_xbox.dll` | `shims/lh_ffx` | 4/4 | Reports no upscaler (documented ffx-api answer). Next: forward to AMD PC FidelityFX DLL |
 | Video | `Bink2Scarlett.dll` | `shims/lh_bink` | 0/23 | Soft stubs: every call returns 0 (no video), logged once |
 

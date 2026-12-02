@@ -628,7 +628,7 @@
    "route": "shim",
    "shim_source": "shims/lh_xg_xs",
    "area": "Textures",
-   "plan": "Xbox texture tiling info; textures are pre-converted so mostly linear layouts"
+   "plan": "Console texture layouts (common/xtexture.h)"
   },
   {
    "dll": "XboxBvhBuilder.dll",
@@ -656,7 +656,7 @@
    "route": "shim",
    "shim_source": "shims/lh_xcrdapi",
    "area": "Storage",
-   "plan": "Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data"
+   "plan": "DirectStorage over Win32 reads: zlib, BCPack (common/bcpack.h), page-list destinations"
   },
   {
    "dll": "amd_fidelityfx_loader_xbox.dll",
