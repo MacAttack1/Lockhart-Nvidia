@@ -32,6 +32,10 @@ struct Presenter {
     HANDLE event = nullptr;
     UINT slot = 0;
     bool broken = false;
+    // Diagnostic: a few frames read back and summarised (is anything drawn at all?).
+    ID3D12Resource* readback = nullptr;
+    UINT64 readbackSize = 0;
+    LONG64 frames = 0;
 };
 Presenter g_present;
 SRWLOCK g_presentLock = SRWLOCK_INIT;
@@ -203,6 +207,47 @@ bool present_setup(Presenter& p, ID3D12CommandQueue* queue, const D3D12_RESOURCE
     return true;
 }
 
+// Waits for the frame just shown and logs what it holds: the share of pixels that are not black
+// and the average colour (8-bit RGBA/BGRA), or the share of non-zero texels (other formats).
+void present_summary(Presenter& p, const D3D12_RESOURCE_DESC& d, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp, LONG64 k) {
+    const UINT64 v = p.slotValue[(p.slot + 2) % 3];
+    if (p.fence->GetCompletedValue() < v && SUCCEEDED(p.fence->SetEventOnCompletion(v, p.event))) WaitForSingleObject(p.event, 2000);
+    uint8_t* m = nullptr;
+    D3D12_RANGE all{0, (SIZE_T)p.readbackSize};
+    if (FAILED(p.readback->Map(0, &all, (void**)&m)) || !m) return;
+    const UINT f = (UINT)d.Format;
+    const bool rgba8 = f == 27 || f == 28 || f == 29 || f == 87 || f == 88 || f == 90 || f == 91;
+    const UINT texel = rgba8 || f == 24 || f == 26 ? 4 : (f >= 9 && f <= 14) ? 8 : 4;
+    uint64_t n = 0, lit = 0, sum[3] = {}, top[3] = {};
+    for (UINT y = 0; y < fp.Footprint.Height; y += 8) {
+        const uint8_t* row = m + fp.Offset + (uint64_t)y * fp.Footprint.RowPitch;
+        for (UINT x = 0; x < fp.Footprint.Width; x += 8) {
+            const uint8_t* t = row + (uint64_t)x * texel;
+            n++;
+            if (rgba8) {
+                if (t[0] | t[1] | t[2]) lit++;
+                for (int c = 0; c < 3; c++) {
+                    sum[c] += t[c];
+                    top[c] = t[c] > top[c] ? t[c] : top[c];
+                }
+            } else {
+                bool any = false;
+                for (UINT b = 0; b < texel; b++) any |= t[b] != 0;
+                lit += any;
+            }
+        }
+    }
+    D3D12_RANGE none{0, 0};
+    p.readback->Unmap(0, &none);
+    if (rgba8)
+        lh::log("present: frame %lld (%llux%u fmt %u): %.1f%% of sampled pixels not black, average (%llu %llu %llu), brightest "
+                "channels (%llu %llu %llu)", (long long)k, (unsigned long long)d.Width, d.Height, f, n ? 100.0 * lit / n : 0.0,
+                n ? sum[0] / n : 0, n ? sum[1] / n : 0, n ? sum[2] / n : 0, top[0], top[1], top[2]);
+    else
+        lh::log("present: frame %lld (%llux%u fmt %u): %.1f%% of sampled texels not zero", (long long)k,
+                (unsigned long long)d.Width, d.Height, f, n ? 100.0 * lit / n : 0.0);
+}
+
 void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource) {
     static const bool off = [] {
         char v[8] = {};
@@ -249,6 +294,37 @@ void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd
             from.pResource = src;
             from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             p.list->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+            const LONG64 k = ++p.frames;
+            const bool sample = k == 60 || k == 600 || k % 3600 == 0;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            if (sample) {
+                UINT64 bytes = 0;
+                g_pcDevice->GetCopyableFootprints(&d, 0, 1, 0, &fp, nullptr, nullptr, &bytes);
+                if (!p.readback || p.readbackSize < bytes) {
+                    if (p.readback) p.readback->Release();
+                    p.readback = nullptr;
+                    D3D12_HEAP_PROPERTIES hp{};
+                    hp.Type = D3D12_HEAP_TYPE_READBACK;
+                    D3D12_RESOURCE_DESC bd{};
+                    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    bd.Width = bytes;
+                    bd.Height = 1;
+                    bd.DepthOrArraySize = 1;
+                    bd.MipLevels = 1;
+                    bd.SampleDesc.Count = 1;
+                    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    if (SUCCEEDED(g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                      nullptr, __uuidof(ID3D12Resource), (void**)&p.readback)))
+                        p.readbackSize = bytes;
+                }
+                if (p.readback) {
+                    D3D12_TEXTURE_COPY_LOCATION rb{};
+                    rb.pResource = p.readback;
+                    rb.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    rb.PlacedFootprint = fp;
+                    p.list->CopyTextureRegion(&rb, 0, 0, 0, &from, nullptr);
+                }
+            }
             b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
             p.list->ResourceBarrier(1, &b);
@@ -259,6 +335,7 @@ void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd
             p.slotValue[s] = p.next;
             queue->Signal(p.fence, p.next++);
             p.slot = (s + 1) % 3;
+            if (sample && p.readback) present_summary(p, d, fp, k);
             if (FAILED(hr)) {
                 static volatile LONG bad = 0;
                 if (InterlockedIncrement(&bad) <= 5) lh::log("present: Present failed 0x%08lX", (unsigned long)hr);

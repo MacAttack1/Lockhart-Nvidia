@@ -51,8 +51,10 @@ const char* kRecNames[kRecCounters] = {
     "descriptors copied into the PC heap", "tables moved below the PC heap's end", "moved tables landing on used pages"};
 volatile LONG64 g_rec[kRecCounters];
 void rec(RecCounter c, LONG64 n = 1) { InterlockedAdd64(&g_rec[c], n); }
+volatile LONG g_census = 0;  // census(): draws left to describe
 void record_report(LONG64 presents) {
     if (!recording_on()) return;
+    if (presents == 600) InterlockedExchange(&g_census, 60);  // the next 60 draws, dispatches and clears in detail
     char line[1600];
     int o = snprintf(line, sizeof(line), "record (after %lld frames):", (long long)presents);
     for (int i = 0; i < kRecCounters && o < (int)sizeof(line) - 80; i++) {
@@ -69,6 +71,22 @@ void record_report(LONG64 presents) {
     if (HeapData* big = g_bigViewHeap)
         lh::log("record: game view heap (%u descriptors, PC heap %u; pages of 4096) - written: %s | tables in: %s", big->gameCount,
                 big->desc.NumDescriptors, page_ranges(g_pageWritten).c_str(), page_ranges(g_pageTabled).c_str());
+}
+
+// ---- census: a few frames' draws in detail (at the 600th frame) -----------------------------
+const char* res_text(ID3D12Resource* r, char* buf, size_t n) {
+    if (!r) return "none";
+    D3D12_RESOURCE_DESC d = r->GetDesc();
+    snprintf(buf, n, "%llux%u fmt %d", (unsigned long long)d.Width, d.Height, (int)d.Format);
+    return buf;
+}
+void census(ListState* s, const char* what, const char* extra) {
+    if (g_census <= 0 || InterlockedDecrement(&g_census) < 0) return;
+    const TranslatedPipeline* tp = s->pipeline ? translated_pipeline(s->pipeline) : nullptr;
+    char a[64], b[64];
+    lh::log("census: %s pso %p (%s%s) topo %u | %u RTs, rt0 %s, depth %s, viewport %.0fx%.0f | %s", what, s->pipeline,
+            tp ? "translated" : "not translated", tp && tp->rects ? ", rectangles" : "", s->topology, s->rtCount,
+            res_text(s->rt0, a, sizeof(a)), res_text(s->ds, b, sizeof(b)), s->vpW, s->vpH, extra);
 }
 
 // ---- shared helpers ------------------------------------------------------------------------
@@ -239,6 +257,10 @@ bool set_draw_topology(ListState* s, ID3D12GraphicsCommandList* L, const Transla
     return true;
 }
 void WINAPI Rec_RSSetViewports(void* self, UINT n, const D3D12_VIEWPORT* v) {
+    if (n && v) {
+        list_state(self)->vpW = v[0].Width;
+        list_state(self)->vpH = v[0].Height;
+    }
     if (n && v) rl(self)->RSSetViewports(n > 16 ? 16 : n, v);
 }
 void WINAPI Rec_RSSetScissorRects(void* self, UINT n, const D3D12_RECT* r) {
@@ -300,6 +322,9 @@ void WINAPI Rec_OMSetRenderTargets(void* self, UINT n, const D3D12_CPU_DESCRIPTO
         d = real_cpu_handle(dsv->ptr);
         if (ID3D12Resource* r = view_resource(d)) used[nused++] = r;
     }
+    s->rtCount = n;
+    s->rt0 = n && rts ? view_resource(pc[0]) : nullptr;
+    s->ds = dsv ? view_resource(d) : nullptr;
     settle(s, L, used, nused);  // what is no longer bound goes back to COMMON
     for (UINT i = 0; i < n && rts; i++)
         if (ID3D12Resource* r = view_resource(pc[i])) move_to(s, L, r, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -504,6 +529,11 @@ bool prepare(void* self, bool compute, bool mesh = false) {
 void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i0) {
     ListState* s = list_state(self);
     s->draws++;
+    {
+        char e[64];
+        snprintf(e, sizeof(e), "DrawInstanced %u vertices x %u", verts, inst);
+        census(s, "draw", e);
+    }
     if (!prepare(self, false)) return;
     rl(self)->DrawInstanced(verts, inst, v0, i0);
     rec(kDraws);
@@ -511,6 +541,11 @@ void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i
 void WINAPI Rec_DrawIndexedInstanced(void* self, UINT idx, UINT inst, UINT start, INT base, UINT i0) {
     ListState* s = list_state(self);
     s->draws++;
+    {
+        char e[64];
+        snprintf(e, sizeof(e), "DrawIndexedInstanced %u indices x %u%s", idx, inst, s->indexOk ? "" : " (no index buffer)");
+        census(s, "draw", e);
+    }
     if (!s->indexOk) { rec(kSkipIndexBuffer); return; }
     if (!prepare(self, false)) return;
     rl(self)->DrawIndexedInstanced(idx, inst, start, base, i0);
@@ -518,6 +553,11 @@ void WINAPI Rec_DrawIndexedInstanced(void* self, UINT idx, UINT inst, UINT start
 }
 void WINAPI Rec_Dispatch(void* self, UINT x, UINT y, UINT z) {
     list_state(self)->dispatches++;
+    {
+        char e[64];
+        snprintf(e, sizeof(e), "Dispatch %ux%ux%u", x, y, z);
+        census(list_state(self), "dispatch", e);
+    }
     if (!x || !y || !z || !prepare(self, true)) return;
     rl(self)->Dispatch(x, y, z);
     rec(kDispatches);
@@ -540,6 +580,12 @@ void WINAPI Rec_ClearRenderTargetView(void* self, D3D12_CPU_DESCRIPTOR_HANDLE rt
     s->clears++;
     D3D12_CPU_DESCRIPTOR_HANDLE h = real_cpu_handle(rtv.ptr);
     ID3D12Resource* res = view_resource(h);
+    if (color) {
+        char e[128], r[64];
+        snprintf(e, sizeof(e), "ClearRenderTargetView %s to (%.3f %.3f %.3f %.3f)", res_text(res, r, sizeof(r)), color[0], color[1],
+                 color[2], color[3]);
+        census(s, "clear", e);
+    }
     if (!res || !color) return;  // not a view Lockhart made: nothing known to clear
     const UINT before = tracked_state(s, res);
     move_to(s, L, res, D3D12_RESOURCE_STATE_RENDER_TARGET);

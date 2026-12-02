@@ -49,6 +49,10 @@ struct ListState {
     void* boundHeaps[2] = {};
     ID3D12GraphicsCommandList6* list6 = nullptr;
     std::vector<std::pair<ID3D12Resource*, UINT>> states;
+    // record.h census: what the draws write to.
+    ID3D12Resource *rt0 = nullptr, *ds = nullptr;
+    UINT rtCount = 0;
+    float vpW = 0, vpH = 0;
     void forget_bindings() {
         viewHeap = samplerHeap = nullptr;
         topologyOk = indexOk = false;
