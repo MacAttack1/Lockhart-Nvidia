@@ -1,0 +1,637 @@
+// record.h - stage 2: the game's GPU work recorded into the PC command list.
+// Included inside d3d12.cpp's anonymous namespace after translated_host.h (it needs res_real,
+// real_cpu_handle, pc_gpu_address, the heap table and translated_pipeline()).
+//
+// Until now the game's draws, dispatches, clears, copies and barriers were counted and dropped.
+// Here they are put on the PC list the game's list stands for, in the game's order:
+//   * State the PC list keeps (topology, viewports, scissors, blend factor, stencil reference,
+//     vertex/index buffers, render targets) is set as the game sets it, with addresses and
+//     descriptor handles translated.
+//   * A draw or dispatch with a pipeline from VIctory's translations sets that pipeline, its host
+//     root signature (translated_host.h), the descriptor heaps, the user data each stage reads
+//     and its root views (VIctory draw.rs user_value / host_word: a table is its byte offset in
+//     its heap, a constant its value, a root address the view's title address). Pipelines that
+//     are stand-ins (no translation, refused by the driver) are not drawn.
+//   * Root views whose title address has no PC resource read a zero-filled dummy buffer instead
+//     of address 0 (a root view is not bounds-checked: address 0 is a GPU page fault).
+//   * Resource states, VIctory's way (it ignores the title's layouts and keeps host textures in
+//     COMMON): non-depth, single-sample textures that are render targets or UAVs are created
+//     with simultaneous access (host_texture_desc), so they are promoted from COMMON to any use
+//     and decay back after each submission. Depth and multisampled textures cannot be: Lockhart
+//     moves them to the state a binding, clear or copy needs and back to COMMON when that ends
+//     (and at Close). The title's own barriers become sync points: a UAV barrier for any barrier
+//     that involves writing (VIctory list.rs pack_barrier_groups / global_barrier_needs_host).
+// Kept out for now (counted, logged): ExecuteIndirect, DispatchX, CopyTextureRegionX,
+// CopyResourceX, ResolveSubresource, UAV clears whose CPU handle is in a shader-visible heap,
+// queries. LH_DRAW=0 turns recording off (the stage-1 behaviour).
+
+bool recording_on() {
+    static const bool on = [] {
+        char v[8] = {};
+        bool off = GetEnvironmentVariableA("LH_DRAW", v, sizeof(v)) && v[0] == '0';
+        lh::log("record: the game's GPU work %s (LH_DRAW=0 turns it off)", off ? "is NOT recorded" : "is recorded on the PC lists");
+        return !off;
+    }();
+    return on;
+}
+
+// ---- counters (whole run) and their report ------------------------------------------------
+enum RecCounter {
+    kDraws, kDispatches, kMeshes, kClears, kCopies, kBarriers,
+    kSkipNoPipeline, kSkipStandIn, kSkipRectangles, kSkipWrongKind, kSkipTopology, kSkipIndexBuffer, kSkipIndirect, kSkipDispatchX,
+    kSkipCopyX, kSkipResolve, kSkipUavClear, kSkipCopyMismatch, kDummyRootView, kTableOutside, kRecCounters
+};
+const char* kRecNames[kRecCounters] = {
+    "draws", "dispatches", "mesh dispatches", "clears", "copies", "barrier sync points",
+    "skipped: no pipeline set", "skipped: pipeline without a translation (stand-in or untranslated)",
+    "skipped: rectangles with a pipeline lacking the rectangle geometry stage", "skipped: pipeline of the other kind", "skipped: topology PC lacks",
+    "skipped: index buffer not found", "skipped: ExecuteIndirect", "skipped: DispatchX", "skipped: CopyTextureRegionX/CopyResourceX",
+    "skipped: ResolveSubresource", "skipped: UAV clear (shader-visible CPU handle)", "skipped: CopyResource of unlike resources",
+    "root views read the dummy buffer", "tables outside the bound heaps"};
+volatile LONG64 g_rec[kRecCounters];
+void rec(RecCounter c, LONG64 n = 1) { InterlockedAdd64(&g_rec[c], n); }
+void record_report(LONG64 presents) {
+    if (!recording_on()) return;
+    char line[1600];
+    int o = snprintf(line, sizeof(line), "record (after %lld frames):", (long long)presents);
+    for (int i = 0; i < kRecCounters && o < (int)sizeof(line) - 80; i++) {
+        LONG64 v = g_rec[i];
+        if (v) o += snprintf(line + o, sizeof(line) - o, " %s %lld;", kRecNames[i], (long long)v);
+    }
+    lh::log("%s", line);
+}
+
+// ---- shared helpers ------------------------------------------------------------------------
+// Buffers for root views whose title address has no PC resource: one only ever read (stays
+// zero) and one for UAVs (host fault/sample counters and unknown title UAVs write into it).
+ID3D12Resource* make_dummy(bool writable) {
+    {
+        ID3D12Resource* r = nullptr;
+        if (!g_pcDevice) return r;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = 4u << 20;
+        d.Height = 1;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.SampleDesc.Count = 1;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        HRESULT hr = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                         __uuidof(ID3D12Resource), (void**)&r);
+        lh::log("record: %s dummy buffer for unknown root views (4 MB) -> 0x%08lX", writable ? "writable" : "read-only",
+                (unsigned long)hr);
+        return r;
+    }
+}
+uint64_t dummy_address(bool writable) {
+    static ID3D12Resource* r = make_dummy(false);
+    static ID3D12Resource* w = make_dummy(true);
+    ID3D12Resource* b = writable ? w : r;
+    return b ? b->GetGPUVirtualAddress() : 0;
+}
+// 1-descriptor shader-visible heaps bound when the game set none of a kind (the host root
+// signatures index heaps directly, which needs both bound).
+ID3D12DescriptorHeap* make_fallback_heap(bool sampler) {
+    ID3D12DescriptorHeap* h = nullptr;
+    if (!g_pcDevice) return h;
+    D3D12_DESCRIPTOR_HEAP_DESC d{};
+    d.Type = sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    d.NumDescriptors = 1;
+    d.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    HRESULT hr = g_pcDevice->CreateDescriptorHeap(&d, __uuidof(ID3D12DescriptorHeap), (void**)&h);
+    lh::log("record: fallback %s heap -> 0x%08lX", sampler ? "sampler" : "view", (unsigned long)hr);
+    return h;
+}
+ID3D12DescriptorHeap* fallback_heap(bool sampler) {
+    static ID3D12DescriptorHeap* v = make_fallback_heap(false);
+    static ID3D12DescriptorHeap* smp = make_fallback_heap(true);
+    return sampler ? smp : v;
+}
+
+// RTV/DSV descriptor (real CPU handle) -> the resource it views, to know what a binding uses.
+SRWLOCK g_viewResLock = SRWLOCK_INIT;
+std::map<uint64_t, ID3D12Resource*>* g_viewRes;
+void note_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r) {
+    AcquireSRWLockExclusive(&g_viewResLock);
+    if (!g_viewRes) g_viewRes = new std::map<uint64_t, ID3D12Resource*>;
+    (*g_viewRes)[h.ptr] = r;
+    ReleaseSRWLockExclusive(&g_viewResLock);
+}
+ID3D12Resource* view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    ID3D12Resource* r = nullptr;
+    AcquireSRWLockShared(&g_viewResLock);
+    if (g_viewRes) {
+        auto it = g_viewRes->find(h.ptr);
+        if (it != g_viewRes->end()) r = it->second;
+    }
+    ReleaseSRWLockShared(&g_viewResLock);
+    return r;
+}
+
+void copy_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE to, D3D12_CPU_DESCRIPTOR_HANDLE from) {
+    note_view_resource(to, view_resource(from));
+}
+
+// Textures Lockhart moves between states itself: those without simultaneous access.
+bool tracked(ID3D12Resource* r) {
+    if (!r) return false;
+    D3D12_RESOURCE_DESC d = r->GetDesc();
+    return d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+}
+UINT tracked_state(ListState* s, ID3D12Resource* r) {
+    for (auto& t : s->states)
+        if (t.first == r) return t.second;
+    return D3D12_RESOURCE_STATE_COMMON;
+}
+void move_to(ListState* s, ID3D12GraphicsCommandList* L, ID3D12Resource* r, UINT want) {
+    if (!tracked(r)) return;
+    UINT have = tracked_state(s, r);
+    if (have == want) return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = r;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = (D3D12_RESOURCE_STATES)have;
+    b.Transition.StateAfter = (D3D12_RESOURCE_STATES)want;
+    L->ResourceBarrier(1, &b);
+    for (auto& t : s->states)
+        if (t.first == r) {
+            t.second = want;
+            return;
+        }
+    s->states.push_back({r, want});
+}
+// Everything Lockhart moved back to COMMON except what `keep` lists.
+void settle(ListState* s, ID3D12GraphicsCommandList* L, ID3D12Resource* const* keep = nullptr, size_t nkeep = 0) {
+    for (auto& t : s->states) {
+        if (t.second == D3D12_RESOURCE_STATE_COMMON) continue;
+        bool kept = false;
+        for (size_t i = 0; i < nkeep; i++) kept |= keep[i] == t.first;
+        if (kept) continue;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = t.first;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = (D3D12_RESOURCE_STATES)t.second;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        L->ResourceBarrier(1, &b);
+        t.second = D3D12_RESOURCE_STATE_COMMON;
+    }
+}
+void sync_point(ID3D12GraphicsCommandList* L) {
+    if (L->GetType() == D3D12_COMMAND_LIST_TYPE_COPY) return;  // copy queues run in order; no UAVs there
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    b.UAV.pResource = nullptr;
+    L->ResourceBarrier(1, &b);
+    rec(kBarriers);
+}
+
+ID3D12GraphicsCommandList* rl(void* self) { return data<ListData>(self)->real; }
+
+// ---- state the PC list keeps -----------------------------------------------------------------
+// The console's own list topologies (VIctory draw.rs): 6 triangle fan, 17 rectangles, 18 line
+// loop, 19 quads, 20 quad strip. Rectangles draw as triangle lists through the pipeline's
+// rectangle geometry stage (translated_host.h find_rect_gs); the others as triangle lists, as
+// VIctory draws them. Resolved at each draw, since the pipeline decides for rectangles.
+const uint32_t kRectangles = 17;
+void WINAPI Rec_IASetPrimitiveTopology(void* self, UINT t) {
+    ListState* s = list_state(self);
+    const bool pc = t <= 5 || (t >= 10 && t <= 13) || (t >= 33 && t <= 64);
+    const bool console = t == 6 || t == kRectangles || t == 18 || t == 19 || t == 20;
+    s->topology = t;
+    s->topologyOk = pc || console;
+    if (!s->topologyOk) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8) lh::log("record: topology %u has no PC equivalent - draws skipped until another is set", t);
+    } else if (console && t != kRectangles) {
+        static volatile LONG seen[32];
+        if (!InterlockedExchange(&seen[t], 1)) lh::log("record: console topology %u drawn as a triangle list", t);
+    }
+}
+// The PC topology for this draw; false: do not draw.
+bool set_draw_topology(ListState* s, ID3D12GraphicsCommandList* L, const TranslatedPipeline* tp) {
+    if (!s->topologyOk) { rec(kSkipTopology); return false; }
+    uint32_t pc = s->topology;
+    if (pc == kRectangles) {
+        if (!tp->rects) { rec(kSkipRectangles); return false; }
+        pc = 4;
+    } else if (pc == 6 || pc == 18 || pc == 19 || pc == 20) {
+        pc = 4;
+    }
+    if (pc != s->boundTopology) {
+        L->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)pc);
+        s->boundTopology = pc;
+    }
+    return true;
+}
+void WINAPI Rec_RSSetViewports(void* self, UINT n, const D3D12_VIEWPORT* v) {
+    if (n && v) rl(self)->RSSetViewports(n > 16 ? 16 : n, v);
+}
+void WINAPI Rec_RSSetScissorRects(void* self, UINT n, const D3D12_RECT* r) {
+    if (n && r) rl(self)->RSSetScissorRects(n > 16 ? 16 : n, r);
+}
+void WINAPI Rec_OMSetBlendFactor(void* self, const FLOAT* f) { rl(self)->OMSetBlendFactor(f); }
+void WINAPI Rec_OMSetStencilRef(void* self, UINT r) { rl(self)->OMSetStencilRef(r); }
+
+void WINAPI Rec_SetDescriptorHeaps(void* self, UINT n, void* const* heaps) {
+    ListState* s = list_state(self);
+    for (UINT i = 0; heaps && i < n && i < 4; i++) {
+        if (!heaps[i] || !lh::is_probe(heaps[i]) || *(void***)heaps[i] != g_heapVt) continue;
+        HeapData* h = heap_of(heaps[i]);
+        if (!(h->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) continue;
+        if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) s->viewHeap = h;
+        else if (h->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) s->samplerHeap = h;
+    }
+}
+
+void WINAPI Rec_IASetIndexBuffer(void* self, const D3D12_INDEX_BUFFER_VIEW* v) {
+    ListState* s = list_state(self);
+    if (!v) {
+        rl(self)->IASetIndexBuffer(nullptr);
+        s->indexOk = false;
+        return;
+    }
+    D3D12_INDEX_BUFFER_VIEW pc = *v;
+    pc.BufferLocation = pc_gpu_address(v->BufferLocation);
+    s->indexOk = pc.BufferLocation != 0;
+    if (!s->indexOk) pc.SizeInBytes = 0;
+    rl(self)->IASetIndexBuffer(s->indexOk ? &pc : nullptr);
+}
+void WINAPI Rec_IASetVertexBuffers(void* self, UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) {
+    if (!v || !n || start + n > 32) return;
+    D3D12_VERTEX_BUFFER_VIEW pc[32];
+    for (UINT i = 0; i < n; i++) {
+        pc[i] = v[i];
+        pc[i].BufferLocation = pc_gpu_address(v[i].BufferLocation);
+        if (!pc[i].BufferLocation) pc[i].SizeInBytes = 0;  // a null slot reads zero
+    }
+    rl(self)->IASetVertexBuffers(start, n, pc);
+}
+
+void WINAPI Rec_OMSetRenderTargets(void* self, UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* rts, BOOL single,
+                                   const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
+    ListState* s = list_state(self);
+    ID3D12GraphicsCommandList* L = rl(self);
+    if (n > 8) n = 8;
+    D3D12_CPU_DESCRIPTOR_HANDLE pc[8];
+    ID3D12Resource* used[9];
+    size_t nused = 0;
+    UINT inc = g_pcDevice ? g_pcDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) : 0;
+    for (UINT i = 0; i < n && rts; i++) {
+        pc[i] = single ? D3D12_CPU_DESCRIPTOR_HANDLE{real_cpu_handle(rts[0].ptr).ptr + (SIZE_T)i * inc} : real_cpu_handle(rts[i].ptr);
+        if (ID3D12Resource* r = view_resource(pc[i])) used[nused++] = r;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE d{};
+    if (dsv) {
+        d = real_cpu_handle(dsv->ptr);
+        if (ID3D12Resource* r = view_resource(d)) used[nused++] = r;
+    }
+    settle(s, L, used, nused);  // what is no longer bound goes back to COMMON
+    for (UINT i = 0; i < n && rts; i++)
+        if (ID3D12Resource* r = view_resource(pc[i])) move_to(s, L, r, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (dsv)
+        if (ID3D12Resource* r = view_resource(d)) move_to(s, L, r, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    L->OMSetRenderTargets(n, n ? pc : nullptr, FALSE, dsv ? &d : nullptr);
+}
+
+// ---- draws and dispatches ---------------------------------------------------------------------
+uint32_t table_offset(ListState* s, uint64_t handle) {
+    HeapData* heaps[2] = {s->viewHeap, s->samplerHeap};
+    for (HeapData* h : heaps) {
+        if (!h) continue;
+        const uint64_t span = (uint64_t)h->desc.NumDescriptors * h->increment;
+        // The game's GPU handles are the real heap's (Heap_GetGPUDescriptorHandleForHeapStart).
+        if (h->gpuStart && handle - h->gpuStart < span) return (uint32_t)(handle - h->gpuStart);
+    }
+    if (handle) {
+        rec(kTableOutside);
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8)
+            lh::log("record: table 0x%llx outside the bound heaps (views 0x%llx +%llu, samplers 0x%llx +%llu)",
+                    (unsigned long long)handle, (unsigned long long)(s->viewHeap ? s->viewHeap->gpuStart : 0),
+                    (unsigned long long)(s->viewHeap ? (uint64_t)s->viewHeap->desc.NumDescriptors * s->viewHeap->increment : 0),
+                    (unsigned long long)(s->samplerHeap ? s->samplerHeap->gpuStart : 0),
+                    (unsigned long long)(s->samplerHeap ? (uint64_t)s->samplerHeap->desc.NumDescriptors * s->samplerHeap->increment : 0));
+    }
+    return 0;
+}
+// VIctory draw.rs user_value / host_word, for what Lockhart can give today.
+uint32_t user_word(ListState* s, const RootArgs& a, const lh::vsh::UserData& u) {
+    using namespace lh::vsh;
+    const uint32_t slot = u.slot < 64 ? u.slot : 63;
+    switch (u.root) {
+        case Constants: return u.dword < 64 ? a.constants[slot][u.dword] : 0;
+        case Descriptor: return (uint32_t)(a.views[slot] >> (u.dword ? 32 : 0));
+        case Table: return table_offset(s, a.tables[slot]);
+        case ImmediateSampler: case ResourceHeap: case SamplerHeap: return 0;
+        default: {
+            const uint32_t kind = u.root - OtherBase;
+            if (kind == kUserRootAddress) return (uint32_t)a.views[slot];
+            if (kind == kUserRootAddress + 1) return (uint32_t)(a.views[slot] >> 32);
+            if (kind == kUserPixelMask) return 0xF;
+            return 0;  // memory base, view addresses, bias, dispatch threads: not given yet
+        }
+    }
+}
+// Sets pipeline, root signature, heaps, user data and root views. False: do not draw.
+bool prepare(void* self, bool compute, bool mesh = false) {
+    ListState* s = list_state(self);
+    ID3D12GraphicsCommandList* L = rl(self);
+    if (!s->pipeline) { rec(kSkipNoPipeline); return false; }
+    const TranslatedPipeline* tp = translated_pipeline(s->pipeline);
+    if (!tp) { rec(kSkipStandIn); return false; }
+    if (tp->compute != compute) { rec(kSkipWrongKind); return false; }
+    if (!compute && !mesh && !set_draw_topology(s, L, tp)) return false;
+    auto* pso = (ID3D12PipelineState*)real_of(s->pipeline);
+    if (!pso) { rec(kSkipStandIn); return false; }
+    // Heaps first: with directly indexed heaps the root signature must be set after them.
+    ID3D12DescriptorHeap* hs[2] = {s->viewHeap ? s->viewHeap->real : fallback_heap(false),
+                                   s->samplerHeap ? s->samplerHeap->real : fallback_heap(true)};
+    if (!hs[0] || !hs[1]) return false;
+    bool heapsChanged = hs[0] != s->boundHeaps[0] || hs[1] != s->boundHeaps[1];
+    if (heapsChanged) {
+        L->SetDescriptorHeaps(2, hs);
+        s->boundHeaps[0] = hs[0];
+        s->boundHeaps[1] = hs[1];
+    }
+    if (pso != s->boundPso) {
+        L->SetPipelineState(pso);
+        s->boundPso = pso;
+    }
+    if (heapsChanged || s->boundRoot[compute] != tp->hostRoot) {
+        if (compute) L->SetComputeRootSignature(tp->hostRoot);
+        else L->SetGraphicsRootSignature(tp->hostRoot);
+        s->boundRoot[compute] = tp->hostRoot;
+    }
+    const RootArgs& a = compute ? s->compute : s->graphics;
+    for (const StageBinding& b : tp->stages) {
+        if (b.userDataParam >= 0 && b.shader) {
+            uint32_t ud[64] = {};
+            const uint32_t n = b.userDataDwords < 64 ? b.userDataDwords : 64;
+            for (const lh::vsh::UserData& u : b.shader->userData)
+                if (u.index < n) ud[u.index] = user_word(s, a, u);
+            if (compute) L->SetComputeRoot32BitConstants((UINT)b.userDataParam, n, ud, 0);
+            else L->SetGraphicsRoot32BitConstants((UINT)b.userDataParam, n, ud, 0);
+        }
+        for (const StageBinding::View& v : b.views) {
+            uint64_t va = 0;
+            if (!is_host_view(v.slot, v.kind == 2) && v.slot < 64) va = pc_gpu_address(a.views[v.slot]);
+            if (!va) {
+                va = dummy_address(v.kind == 2);
+                rec(kDummyRootView);
+            }
+            if (!va) return false;  // no dummy either: drawing would read address 0
+            if (compute) {
+                if (v.kind == 0) L->SetComputeRootConstantBufferView(v.param, va);
+                else if (v.kind == 1) L->SetComputeRootShaderResourceView(v.param, va);
+                else L->SetComputeRootUnorderedAccessView(v.param, va);
+            } else {
+                if (v.kind == 0) L->SetGraphicsRootConstantBufferView(v.param, va);
+                else if (v.kind == 1) L->SetGraphicsRootShaderResourceView(v.param, va);
+                else L->SetGraphicsRootUnorderedAccessView(v.param, va);
+            }
+        }
+    }
+    return true;
+}
+void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i0) {
+    ListState* s = list_state(self);
+    s->draws++;
+    if (!prepare(self, false)) return;
+    rl(self)->DrawInstanced(verts, inst, v0, i0);
+    rec(kDraws);
+}
+void WINAPI Rec_DrawIndexedInstanced(void* self, UINT idx, UINT inst, UINT start, INT base, UINT i0) {
+    ListState* s = list_state(self);
+    s->draws++;
+    if (!s->indexOk) { rec(kSkipIndexBuffer); return; }
+    if (!prepare(self, false)) return;
+    rl(self)->DrawIndexedInstanced(idx, inst, start, base, i0);
+    rec(kDraws);
+}
+void WINAPI Rec_Dispatch(void* self, UINT x, UINT y, UINT z) {
+    list_state(self)->dispatches++;
+    if (!x || !y || !z || !prepare(self, true)) return;
+    rl(self)->Dispatch(x, y, z);
+    rec(kDispatches);
+}
+void WINAPI Rec_DispatchMesh(void* self, UINT x, UINT y, UINT z) {
+    ListState* s = list_state(self);
+    s->dispatches++;
+    if (!s->list6) rl(self)->QueryInterface(__uuidof(ID3D12GraphicsCommandList6), (void**)&s->list6);
+    if (!s->list6 || !x || !y || !z || !prepare(self, false, true)) return;
+    s->list6->DispatchMesh(x, y, z);
+    rec(kMeshes);
+}
+void WINAPI Rec_ExecuteIndirect(void* self) { list_state(self)->draws++; rec(kSkipIndirect); }
+void WINAPI Rec_DispatchX(void* self) { list_state(self)->dispatches++; rec(kSkipDispatchX); }
+
+// ---- clears -----------------------------------------------------------------------------------
+void WINAPI Rec_ClearRenderTargetView(void* self, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT* color, UINT n, const D3D12_RECT* r) {
+    ListState* s = list_state(self);
+    ID3D12GraphicsCommandList* L = rl(self);
+    s->clears++;
+    D3D12_CPU_DESCRIPTOR_HANDLE h = real_cpu_handle(rtv.ptr);
+    ID3D12Resource* res = view_resource(h);
+    if (!res || !color) return;  // not a view Lockhart made: nothing known to clear
+    const UINT before = tracked_state(s, res);
+    move_to(s, L, res, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    L->ClearRenderTargetView(h, color, n, n ? r : nullptr);
+    move_to(s, L, res, before);
+    rec(kClears);
+}
+void WINAPI Rec_ClearDepthStencilView(void* self, D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
+                                      UINT n, const D3D12_RECT* r) {
+    ListState* s = list_state(self);
+    ID3D12GraphicsCommandList* L = rl(self);
+    s->clears++;
+    D3D12_CPU_DESCRIPTOR_HANDLE h = real_cpu_handle(dsv.ptr);
+    ID3D12Resource* res = view_resource(h);
+    if (!res || !(flags & 3)) return;
+    const UINT before = tracked_state(s, res);
+    move_to(s, L, res, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    L->ClearDepthStencilView(h, (D3D12_CLEAR_FLAGS)(flags & 3), depth, stencil, n, n ? r : nullptr);
+    move_to(s, L, res, before);
+    rec(kClears);
+}
+bool in_shader_visible_heap(uint64_t realCpu) {
+    bool visible = true;  // unknown: treat as unusable
+    AcquireSRWLockShared(&g_heapTableLock);
+    for (auto& e : g_heapsByCpu) {
+        HeapData* d = e.second;
+        if (realCpu - d->realCpuStart < (uint64_t)d->desc.NumDescriptors * d->increment) {
+            visible = (d->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_heapTableLock);
+    return visible;
+}
+uint64_t pc_gpu_handle(ListState* s, uint64_t game) {
+    HeapData* h = s->viewHeap;
+    if (!h || !h->gpuStart) return 0;
+    const uint64_t span = (uint64_t)h->desc.NumDescriptors * h->increment;
+    return game - h->gpuStart < span ? game : 0;
+}
+template <bool Float>
+void clear_uav(void* self, uint64_t gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu, void* res, const void* values, UINT n, const D3D12_RECT* r) {
+    ListState* s = list_state(self);
+    s->clears++;
+    D3D12_CPU_DESCRIPTOR_HANDLE h = real_cpu_handle(cpu.ptr);
+    ID3D12Resource* rr = res_real(res);
+    uint64_t g = pc_gpu_handle(s, gpu);
+    if (!rr || !values || !g || in_shader_visible_heap(h.ptr)) { rec(kSkipUavClear); return; }
+    ID3D12GraphicsCommandList* L = rl(self);
+    ID3D12DescriptorHeap* hs[2] = {s->viewHeap->real, s->samplerHeap ? s->samplerHeap->real : fallback_heap(true)};
+    if (!hs[1]) { rec(kSkipUavClear); return; }
+    if (hs[0] != s->boundHeaps[0] || hs[1] != s->boundHeaps[1]) {
+        L->SetDescriptorHeaps(2, hs);
+        s->boundHeaps[0] = hs[0];
+        s->boundHeaps[1] = hs[1];
+        s->boundRoot[0] = s->boundRoot[1] = nullptr;  // root signatures are set again after a heap change
+    }
+    if (Float) L->ClearUnorderedAccessViewFloat({g}, h, rr, (const FLOAT*)values, n, n ? r : nullptr);
+    else L->ClearUnorderedAccessViewUint({g}, h, rr, (const UINT*)values, n, n ? r : nullptr);
+    rec(kClears);
+}
+void WINAPI Rec_ClearUavUint(void* self, uint64_t gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu, void* res, const UINT* v, UINT n, const D3D12_RECT* r) {
+    clear_uav<false>(self, gpu, cpu, res, v, n, r);
+}
+void WINAPI Rec_ClearUavFloat(void* self, uint64_t gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu, void* res, const FLOAT* v, UINT n, const D3D12_RECT* r) {
+    clear_uav<true>(self, gpu, cpu, res, v, n, r);
+}
+
+// ---- copies -----------------------------------------------------------------------------------
+void WINAPI Rec_CopyBufferRegion(void* self, void* dst, UINT64 dOff, void* src, UINT64 sOff, UINT64 n) {
+    list_state(self)->copies++;
+    ID3D12Resource *d = res_real(dst), *s = res_real(src);
+    if (!d || !s || !n) return;
+    const UINT64 dw = d->GetDesc().Width, sw = s->GetDesc().Width;
+    if (dOff > dw || n > dw - dOff || sOff > sw || n > sw - sOff) return;  // PC rejects out-of-range copies
+    rl(self)->CopyBufferRegion(d, dOff, s, sOff, n);
+    rec(kCopies);
+}
+void WINAPI Rec_CopyTextureRegion(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
+                                  const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
+    ListState* s = list_state(self);
+    s->copies++;
+    if (!dst || !src) return;
+    D3D12_TEXTURE_COPY_LOCATION d = *dst, c = *src;
+    d.pResource = res_real(dst->pResource);
+    c.pResource = res_real(src->pResource);
+    if (!d.pResource || !c.pResource) return;
+    // Footprints name the texture's format: Xbox-only ones become the PC format it was made with.
+    if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+        d.PlacedFootprint.Footprint.Format = (DXGI_FORMAT)pc_format((UINT)d.PlacedFootprint.Footprint.Format);
+    if (c.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+        c.PlacedFootprint.Footprint.Format = (DXGI_FORMAT)pc_format((UINT)c.PlacedFootprint.Footprint.Format);
+    ID3D12GraphicsCommandList* L = rl(self);
+    const UINT bd = tracked_state(s, d.pResource), bs = tracked_state(s, c.pResource);
+    move_to(s, L, d.pResource, D3D12_RESOURCE_STATE_COPY_DEST);
+    move_to(s, L, c.pResource, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    L->CopyTextureRegion(&d, x, y, z, &c, box);
+    move_to(s, L, d.pResource, bd);
+    move_to(s, L, c.pResource, bs);
+    rec(kCopies);
+}
+void WINAPI Rec_CopyResource(void* self, void* dst, void* src) {
+    ListState* s = list_state(self);
+    s->copies++;
+    ID3D12Resource *d = res_real(dst), *c = res_real(src);
+    if (!d || !c) return;
+    D3D12_RESOURCE_DESC a = d->GetDesc(), b = c->GetDesc();
+    if (a.Dimension != b.Dimension || a.Width != b.Width || a.Height != b.Height || a.DepthOrArraySize != b.DepthOrArraySize ||
+        a.MipLevels != b.MipLevels || a.SampleDesc.Count != b.SampleDesc.Count ||
+        (a.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && format_family((UINT)a.Format) != format_family((UINT)b.Format))) {
+        rec(kSkipCopyMismatch);
+        return;
+    }
+    ID3D12GraphicsCommandList* L = rl(self);
+    const UINT bd = tracked_state(s, d), bs = tracked_state(s, c);
+    move_to(s, L, d, D3D12_RESOURCE_STATE_COPY_DEST);
+    move_to(s, L, c, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    L->CopyResource(d, c);
+    move_to(s, L, d, bd);
+    move_to(s, L, c, bs);
+    rec(kCopies);
+}
+void WINAPI Rec_CopyX(void* self) { list_state(self)->copies++; rec(kSkipCopyX); }
+void WINAPI Rec_Resolve(void* self) { list_state(self)->copies++; rec(kSkipResolve); }
+
+// ---- barriers: the title's become sync points (states are Lockhart's own, see above) ---------
+UINT WINAPI Rec_ResourceBarrier(void* self, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    list_state(self)->barriers++;
+    // Every legacy barrier (transition, UAV, aliasing) orders work: one sync point for the call.
+    if (b && n) sync_point(rl(self));
+    return 0;
+}
+// #146 Barrier(groups): D3D12_BARRIER_GROUP {type, count, pointer}; every barrier starts
+// {syncBefore, syncAfter, accessBefore, accessAfter}. A sync point where any side writes or is
+// COMMON / NO_ACCESS (VIctory global_barrier_needs_host).
+void WINAPI Rec_BarrierGroups(void* self, UINT n, const uint8_t* groups) {
+    list_state(self)->barriers++;
+    struct Group { uint32_t type, num; const uint8_t* p; };
+    const uint32_t kWrite = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000, kNoAccess = 0x80000000u;
+    // D3D12_BARRIER_TYPE 0 global (16 bytes), 1 texture (64), 2 buffer (40).
+    const size_t stride[3] = {16, 64, 40};
+    bool need = false;
+    for (UINT g = 0; groups && g < n && g < 256 && !need; g++) {
+        Group gr;
+        memcpy(&gr, groups + g * sizeof(Group), sizeof(Group));
+        if (gr.type > 2 || !gr.p) { need = true; break; }
+        const size_t st = stride[gr.type];
+        for (uint32_t i = 0; i < gr.num && i < 4096 && !need; i++) {
+            uint32_t w[4];
+            memcpy(w, gr.p + i * st, 16);
+            if (!w[0] || !w[1]) continue;  // no work before or after: nothing to wait for
+            need = !w[2] || !w[3] || w[2] == kNoAccess || w[3] == kNoAccess || ((w[2] | w[3]) & kWrite);
+        }
+    }
+    if (need) sync_point(rl(self));
+}
+
+// ---- list life ------------------------------------------------------------------------------
+HRESULT WINAPI Rec_Close(void* self) {
+    ListState* s = list_state(self);
+    settle(s, rl(self));
+    s->states.clear();
+    rl(self)->Close();
+    return S_OK;
+}
+
+void install_record_methods(void** vt) {
+    if (!recording_on()) return;
+    vt[9] = (void*)&Rec_Close;
+    vt[12] = (void*)&Rec_DrawInstanced;
+    vt[13] = (void*)&Rec_DrawIndexedInstanced;
+    vt[14] = (void*)&Rec_Dispatch;
+    vt[15] = (void*)&Rec_CopyBufferRegion;
+    vt[16] = (void*)&Rec_CopyTextureRegion;
+    vt[17] = (void*)&Rec_CopyResource;
+    vt[19] = (void*)&Rec_Resolve;
+    vt[20] = (void*)&Rec_IASetPrimitiveTopology;
+    vt[21] = (void*)&Rec_RSSetViewports;
+    vt[22] = (void*)&Rec_RSSetScissorRects;
+    vt[23] = (void*)&Rec_OMSetBlendFactor;
+    vt[24] = (void*)&Rec_OMSetStencilRef;
+    vt[26] = (void*)&Rec_ResourceBarrier;
+    vt[32] = (void*)&Rec_SetDescriptorHeaps;
+    vt[47] = (void*)&Rec_IASetIndexBuffer;
+    vt[48] = (void*)&Rec_IASetVertexBuffers;
+    vt[50] = (void*)&Rec_OMSetRenderTargets;
+    vt[51] = (void*)&Rec_ClearDepthStencilView;
+    vt[52] = (void*)&Rec_ClearRenderTargetView;
+    vt[53] = (void*)&Rec_ClearUavUint;
+    vt[54] = (void*)&Rec_ClearUavFloat;
+    vt[61] = (void*)&Rec_ExecuteIndirect;
+    vt[80] = (void*)&Rec_DispatchX;
+    vt[85] = (void*)&Rec_CopyX;
+    vt[86] = (void*)&Rec_CopyX;
+    vt[100] = (void*)&Rec_DispatchX;  // DispatchMeshX: arguments not known yet
+    vt[129] = (void*)&Rec_DispatchMesh;
+    vt[146] = (void*)&Rec_BarrierGroups;
+}

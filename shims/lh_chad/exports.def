@@ -1,0 +1,7 @@
+LIBRARY "chad.dll"
+EXPORTS
+    XDspActivate=lh_XDspActivate
+    XDspConnectWithMaximumStreamLimit=lh_XDspConnectWithMaximumStreamLimit
+    XDspDeactivate=lh_XDspDeactivate
+    XDspDisconnect=lh_XDspDisconnect
+    XDspSubmitCommand=lh_XDspSubmitCommand

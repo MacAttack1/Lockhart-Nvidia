@@ -1,0 +1,1105 @@
+{
+ "exe": "game_scarlett_master.exe",
+ "timestamp": "0x6AF783D4",
+ "dlls": [
+  {
+   "dll": "api-ms-win-core-processthreads-l1-1-2.dll",
+   "delay": false,
+   "functions": [
+    "SetProcessPriorityBoost"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-processthreads-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "CreateThread",
+    "GetCurrentProcess",
+    "GetCurrentProcessId",
+    "GetCurrentThreadId",
+    "GetProcessId",
+    "GetStartupInfoW",
+    "GetThreadPriority",
+    "OpenThread",
+    "ResumeThread",
+    "SetThreadPriority",
+    "SuspendThread",
+    "TerminateProcess"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-libraryloader-l1-2-0.dll",
+   "delay": false,
+   "functions": [
+    "FreeLibrary",
+    "GetModuleFileNameA",
+    "GetModuleFileNameW",
+    "GetModuleHandleA",
+    "GetModuleHandleW",
+    "GetProcAddress",
+    "LoadLibraryExA",
+    "LoadLibraryExW"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-profile-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "QueryPerformanceCounter",
+    "QueryPerformanceFrequency"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "MSVCP140.dll",
+   "delay": false,
+   "functions": [
+    "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+    "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+    "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z",
+    "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+    "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+    "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+    "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ",
+    "??0_Locinfo@std@@QEAA@HPEBD@Z",
+    "??0_Lockit@std@@QEAA@H@Z",
+    "??0ios_base@std@@IEAA@XZ",
+    "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+    "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+    "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+    "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ",
+    "??1_Locinfo@std@@QEAA@XZ",
+    "??1_Lockit@std@@QEAA@XZ",
+    "??1ios_base@std@@UEAA@XZ",
+    "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z",
+    "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z",
+    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z",
+    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
+    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z",
+    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z",
+    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z",
+    "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z",
+    "??Bid@locale@std@@QEAA_KXZ",
+    "??_7?$basic_ios@DU?$char_traits@D@std@@@std@@6B@",
+    "??_7?$basic_ios@_WU?$char_traits@_W@std@@@std@@6B@",
+    "??_7ios_base@std@@6B@",
+    "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+    "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
+    "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+    "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+    "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+    "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+    "?_Id_cnt@id@locale@std@@0HA",
+    "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ",
+    "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z",
+    "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z",
+    "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+    "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+    "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ",
+    "?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z",
+    "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z",
+    "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+    "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ",
+    "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+    "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ",
+    "?_Random_device@std@@YAIXZ",
+    "?_Syserror_map@std@@YAPEBDH@Z",
+    "?_Throw_C_error@std@@YAXH@Z",
+    "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+    "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ",
+    "?_Winerror_map@std@@YAHH@Z",
+    "?_Xbad_alloc@std@@YAXXZ",
+    "?_Xbad_function_call@std@@YAXXZ",
+    "?_Xinvalid_argument@std@@YAXPEBD@Z",
+    "?_Xlength_error@std@@YAXPEBD@Z",
+    "?_Xout_of_range@std@@YAXPEBD@Z",
+    "?_Xruntime_error@std@@YAXPEBD@Z",
+    "?always_noconv@codecvt_base@std@@QEBA_NXZ",
+    "?classic@locale@std@@SAAEBV12@XZ",
+    "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+    "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ",
+    "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ",
+    "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ",
+    "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ",
+    "?good@ios_base@std@@QEBA_NXZ",
+    "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
+    "?id@?$ctype@_W@std@@2V0locale@2@A",
+    "?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z",
+    "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z",
+    "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z",
+    "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+    "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z",
+    "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z",
+    "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z",
+    "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+    "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+    "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z",
+    "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+    "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z",
+    "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+    "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z",
+    "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+    "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ",
+    "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z",
+    "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z",
+    "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+    "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ",
+    "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+    "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+    "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+    "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ",
+    "?uncaught_exception@std@@YA_NXZ",
+    "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z",
+    "?widen@?$ctype@_W@std@@QEBA_WD@Z",
+    "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z",
+    "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+    "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z",
+    "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
+    "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z",
+    "_Mtx_destroy_in_situ",
+    "_Mtx_init_in_situ",
+    "_Mtx_lock",
+    "_Mtx_unlock",
+    "_Query_perf_counter",
+    "_Query_perf_frequency",
+    "_Xtime_get_ticks"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-file-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "CreateDirectoryW",
+    "CreateFileW",
+    "DeleteFileW",
+    "FileTimeToLocalFileTime",
+    "FindClose",
+    "FindFirstFileW",
+    "FindNextFileW",
+    "FlushFileBuffers",
+    "GetDiskFreeSpaceExW",
+    "GetFileAttributesA",
+    "GetFileAttributesExW",
+    "GetFileAttributesW",
+    "GetFileSizeEx",
+    "GetFileTime",
+    "LocalFileTimeToFileTime",
+    "ReadFile",
+    "RemoveDirectoryW",
+    "SetEndOfFile",
+    "SetFileAttributesW",
+    "SetFilePointerEx",
+    "SetFileTime",
+    "WriteFile"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-localization-l1-2-3.dll",
+   "delay": false,
+   "functions": [
+    "GetUserDefaultGeoName"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-errorhandling-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "GetLastError",
+    "SetUnhandledExceptionFilter",
+    "UnhandledExceptionFilter"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-handle-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "CloseHandle"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-processenvironment-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "GetCommandLineA"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "xmem.dll",
+   "delay": false,
+   "functions": [
+    "XMemAlloc",
+    "XMemAllocDefault",
+    "XMemAllocatePhysicalPages",
+    "XMemFree",
+    "XMemFreeDefault",
+    "XMemFreePhysicalPages",
+    "XMemGetWorkingSetStatistics",
+    "XMemIsToolsMemAvailable",
+    "XMemMapPhysicalPages",
+    "XMemMapPhysicalPagesScatter",
+    "XMemTransferMemory",
+    "XMemVirtualAlloc"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_xmem",
+   "area": "Memory",
+   "plan": "Emulate physical-page allocation on VirtualAlloc; budget for 6 GB VRAM"
+  },
+  {
+   "dll": "api-ms-win-core-memory-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "VirtualAlloc",
+    "VirtualFree",
+    "VirtualQueryEx"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-localization-l1-2-0.dll",
+   "delay": false,
+   "functions": [
+    "FormatMessageA",
+    "GetUserDefaultLocaleName",
+    "LocaleNameToLCID"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-synch-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "AcquireSRWLockExclusive",
+    "CreateEventA",
+    "CreateEventW",
+    "CreateMutexA",
+    "CreateSemaphoreExW",
+    "DeleteCriticalSection",
+    "EnterCriticalSection",
+    "InitializeCriticalSection",
+    "InitializeCriticalSectionAndSpinCount",
+    "LeaveCriticalSection",
+    "ReleaseMutex",
+    "ReleaseSRWLockExclusive",
+    "ReleaseSemaphore",
+    "ResetEvent",
+    "SetEvent",
+    "WaitForSingleObject",
+    "WaitForSingleObjectEx"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-psm-appnotify-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "RegisterAppStateChangeNotification",
+    "UnregisterAppStateChangeNotification"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+   "delay": false,
+   "functions": [
+    "RegisterAppConstrainedChangeNotification",
+    "UnregisterAppConstrainedChangeNotification"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-processthreads-l1-1-1.dll",
+   "delay": false,
+   "functions": [
+    "GetCurrentThreadStackLimits",
+    "IsProcessorFeaturePresent"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-processtopology-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "GetThreadGroupAffinity",
+    "SetThreadGroupAffinity"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-synch-l1-2-0.dll",
+   "delay": false,
+   "functions": [
+    "Sleep"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-sysinfo-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "GetLocalTime",
+    "GetLogicalProcessorInformation",
+    "GetSystemTime",
+    "GetSystemTimeAsFileTime",
+    "GetTickCount64",
+    "GlobalMemoryStatusEx"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-debug-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "IsDebuggerPresent",
+    "OutputDebugStringA"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "WerRegisterFile"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "d3d12_xs.dll",
+   "delay": false,
+   "functions": [
+    "D3D12ConfigureVirtualMemoryX",
+    "D3D12SerializeVersionedRootSignature",
+    "D3D12XboxCreateDevice"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_d3d12_xs",
+   "area": "Graphics",
+   "plan": "Entry points done; the device is a probe that logs the methods the game needs. Next: real device over PC D3D12, shader translation + cache"
+  },
+  {
+   "dll": "ADVAPI32.dll",
+   "delay": false,
+   "functions": [
+    "RegCloseKey",
+    "RegOpenKeyW",
+    "RegQueryValueExW"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "CreateWindowExA",
+    "DefWindowProcA",
+    "RegisterClassExA"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "ShowWindow"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "DispatchMessageA",
+    "PeekMessageA"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "ext-ms-win-rtcore-ntuser-message-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "TranslateMessage"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "WS2_32.dll",
+   "delay": false,
+   "functions": [
+    "#111",
+    "#115",
+    "#151",
+    "#1",
+    "#2",
+    "#3",
+    "#4",
+    "freeaddrinfo",
+    "getaddrinfo",
+    "#52",
+    "#57",
+    "#6",
+    "#7",
+    "#9",
+    "#11",
+    "#10",
+    "#13",
+    "#16",
+    "#17",
+    "#18",
+    "#19",
+    "#20",
+    "#21",
+    "#22",
+    "#23"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-string-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "MultiByteToWideChar",
+    "WideCharToMultiByte"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-file-l2-1-0.dll",
+   "delay": false,
+   "functions": [
+    "MoveFileExW"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-timezone-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "FileTimeToSystemTime",
+    "SystemTimeToFileTime"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-sysinfo-l1-2-0.dll",
+   "delay": false,
+   "functions": [
+    "GetSystemTimePreciseAsFileTime"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-com-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "CoCreateGuid",
+    "CoCreateInstance",
+    "CoInitializeEx",
+    "CoTaskMemFree",
+    "CoUninitialize",
+    "PropVariantClear",
+    "StringFromGUID2"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "MFPlat.DLL",
+   "delay": false,
+   "functions": [
+    "MFCreateAttributes",
+    "MFCreateMediaType",
+    "MFCreateSourceResolver",
+    "MFGetSystemTime",
+    "MFShutdown",
+    "MFStartup"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "MFReadWrite.dll",
+   "delay": false,
+   "functions": [
+    "MFCreateSourceReaderFromMediaSource"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "WINHTTP.dll",
+   "delay": false,
+   "functions": [
+    "WinHttpAddRequestHeaders",
+    "WinHttpCloseHandle",
+    "WinHttpConnect",
+    "WinHttpCrackUrl",
+    "WinHttpOpen",
+    "WinHttpOpenRequest",
+    "WinHttpQueryDataAvailable",
+    "WinHttpQueryHeaders",
+    "WinHttpReadData",
+    "WinHttpReceiveResponse",
+    "WinHttpSendRequest",
+    "WinHttpSetOption",
+    "WinHttpSetStatusCallback",
+    "WinHttpSetTimeouts",
+    "WinHttpWriteData"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "RtlCaptureContext",
+    "RtlLookupFunctionEntry",
+    "RtlVirtualUnwind"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-synch-l1-2-1.dll",
+   "delay": false,
+   "functions": [
+    "CreateSemaphoreW",
+    "WaitForMultipleObjects"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-libraryloader-l1-2-1.dll",
+   "delay": false,
+   "functions": [
+    "LoadLibraryW"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "GameInput.dll",
+   "delay": false,
+   "functions": [
+    "#1"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_gameinput",
+   "area": "Input",
+   "plan": "Forward to the PC GameInput runtime"
+  },
+  {
+   "dll": "api-ms-win-core-string-obsolete-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "lstrcmpW"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "chad.dll",
+   "delay": false,
+   "functions": [
+    "XDspActivate",
+    "XDspConnectWithMaximumStreamLimit",
+    "XDspDeactivate",
+    "XDspDisconnect",
+    "XDspSubmitCommand"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_chad",
+   "area": "Audio",
+   "plan": "Next: software DSP"
+  },
+  {
+   "dll": "xg_xs.dll",
+   "delay": false,
+   "functions": [
+    "XGCreateTextureComputer",
+    "XGSuggestSwizzleMode"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_xg_xs",
+   "area": "Textures",
+   "plan": "Xbox texture tiling info; textures are pre-converted so mostly linear layouts"
+  },
+  {
+   "dll": "XboxBvhBuilder.dll",
+   "delay": false,
+   "functions": [
+    "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z",
+    "??1XboxBvhBuilder@@QEAA@XZ",
+    "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z",
+    "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z",
+    "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z",
+    "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z",
+    "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_xboxbvh",
+   "area": "Ray tracing",
+   "plan": "Disabled on laptop profile; no-op builds"
+  },
+  {
+   "dll": "XCRDAPI.dll",
+   "delay": false,
+   "functions": [
+    "DStorageGetFactory"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_xcrdapi",
+   "area": "Storage",
+   "plan": "Factory is a probe (staging-size call accepted). Next: queues/files over Win32 async IO and converted data"
+  },
+  {
+   "dll": "amd_fidelityfx_loader_xbox.dll",
+   "delay": false,
+   "functions": [
+    "ffxCreateContext",
+    "ffxDestroyContext",
+    "ffxDispatch",
+    "ffxQuery"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_ffx",
+   "area": "Upscaling",
+   "plan": "Reports no upscaler (documented ffx-api answer). Next: forward to AMD PC FidelityFX DLL"
+  },
+  {
+   "dll": "libHttpClient.GDK.dll",
+   "delay": false,
+   "functions": [
+    "HCCleanupAsync",
+    "HCHttpCallCloseHandle",
+    "HCHttpCallCreate",
+    "HCHttpCallDuplicateHandle",
+    "HCHttpCallGetRequestUrl",
+    "HCHttpCallPerformAsync",
+    "HCHttpCallRequestGetHeaderAtIndex",
+    "HCHttpCallRequestGetNumHeaders",
+    "HCHttpCallRequestGetRequestBodyBytes",
+    "HCHttpCallRequestGetRetryAllowed",
+    "HCHttpCallRequestGetRetryCacheId",
+    "HCHttpCallRequestGetRetryDelay",
+    "HCHttpCallRequestGetTimeout",
+    "HCHttpCallRequestGetTimeoutWindow",
+    "HCHttpCallRequestGetUrl",
+    "HCHttpCallRequestSetHeader",
+    "HCHttpCallRequestSetRequestBodyBytes",
+    "HCHttpCallRequestSetRequestBodyString",
+    "HCHttpCallRequestSetRetryAllowed",
+    "HCHttpCallRequestSetRetryCacheId",
+    "HCHttpCallRequestSetRetryDelay",
+    "HCHttpCallRequestSetTimeout",
+    "HCHttpCallRequestSetTimeoutWindow",
+    "HCHttpCallRequestSetUrl",
+    "HCHttpCallResponseGetHeader",
+    "HCHttpCallResponseGetHeaderAtIndex",
+    "HCHttpCallResponseGetNetworkErrorCode",
+    "HCHttpCallResponseGetNumHeaders",
+    "HCHttpCallResponseGetPlatformNetworkErrorMessage",
+    "HCHttpCallResponseGetResponseBodyBytes",
+    "HCHttpCallResponseGetResponseBodyBytesSize",
+    "HCHttpCallResponseGetResponseString",
+    "HCHttpCallResponseGetStatusCode",
+    "HCHttpCallSetTracing",
+    "HCInitialize",
+    "HCSettingsGetTraceLevel",
+    "HCTraceImplMessage",
+    "HCTraceSetEtwEnabled"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_httpclient",
+   "area": "Online",
+   "plan": "Offline: every request fails cleanly"
+  },
+  {
+   "dll": "api-ms-win-core-namedpipe-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "SetNamedPipeHandleState",
+    "WaitNamedPipeW"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "xapu.dll",
+   "delay": false,
+   "functions": [
+    "XApuConnect",
+    "XApuDequeueResult",
+    "XApuDisconnect",
+    "XApuEnqueueCommand",
+    "XApuGetResultCount"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_xapu",
+   "area": "Audio",
+   "plan": "Required at startup (XApuConnect). Next: software command queue"
+  },
+  {
+   "dll": "AcpHal.dll",
+   "delay": false,
+   "functions": [
+    "AcpHalAllocateShapeContexts",
+    "AcpHalCreate",
+    "AcpHalReleaseShapeContexts",
+    "ApuAlloc",
+    "ApuCreateHeap",
+    "ApuFree",
+    "ApuIsVirtualAddressValid",
+    "ApuMapApuAddress",
+    "ApuMapVirtualAddress"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_acphal",
+   "area": "Audio",
+   "plan": "Required at startup (failure asserts). Next: emulate audio-processor heap + shape contexts"
+  },
+  {
+   "dll": "Bink2Scarlett.dll",
+   "delay": false,
+   "functions": [
+    "BinkClose",
+    "BinkDoFrame",
+    "BinkDoFrameAsyncMulti",
+    "BinkDoFrameAsyncWait",
+    "BinkFreeGlobals",
+    "BinkGetFrameBuffersInfo",
+    "BinkGetKeyFrame",
+    "BinkGetPlatformInfo",
+    "BinkGoto",
+    "BinkNextFrame",
+    "BinkOpenWithOptions",
+    "BinkPause",
+    "BinkRegisterFrameBuffers",
+    "BinkRequestStopAsyncThreadsMulti",
+    "BinkSetMemory",
+    "BinkSetOSFileCallbacks",
+    "BinkSetSoundSystem",
+    "BinkSetVolume",
+    "BinkSetWillLoop",
+    "BinkShouldSkip",
+    "BinkStartAsyncThread",
+    "BinkWait",
+    "BinkWaitStopAsyncThreadsMulti"
+   ],
+   "route": "shim",
+   "shim_source": "shims/lh_bink",
+   "area": "Video",
+   "plan": "Soft stubs: every call returns 0 (no video), logged once"
+  },
+  {
+   "dll": "api-ms-win-core-datetime-l1-1-1.dll",
+   "delay": false,
+   "functions": [
+    "GetDateFormatEx",
+    "GetTimeFormatEx"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "bcrypt.dll",
+   "delay": false,
+   "functions": [
+    "BCryptCloseAlgorithmProvider",
+    "BCryptGenRandom",
+    "BCryptOpenAlgorithmProvider"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-heap-l2-1-0.dll",
+   "delay": false,
+   "functions": [
+    "LocalFree"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-core-interlocked-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "InitializeSListHead"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "VCRUNTIME140.dll",
+   "delay": false,
+   "functions": [
+    "_CxxThrowException",
+    "__C_specific_handler",
+    "__CxxFrameHandler3",
+    "__RTDynamicCast",
+    "__current_exception",
+    "__current_exception_context",
+    "__intrinsic_setjmp",
+    "__std_exception_copy",
+    "__std_exception_destroy",
+    "__std_terminate",
+    "__std_type_info_compare",
+    "_purecall",
+    "_set_purecall_handler",
+    "longjmp",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "strchr",
+    "strrchr",
+    "strstr",
+    "wcsrchr"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "VCRUNTIME140_1.dll",
+   "delay": false,
+   "functions": [
+    "__CxxFrameHandler4"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-stdio-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "__acrt_iob_func",
+    "__p__commode",
+    "__stdio_common_vfprintf",
+    "__stdio_common_vfwprintf",
+    "__stdio_common_vsnwprintf_s",
+    "__stdio_common_vsprintf",
+    "__stdio_common_vsprintf_s",
+    "__stdio_common_vsscanf",
+    "__stdio_common_vswprintf",
+    "__stdio_common_vswprintf_s",
+    "__stdio_common_vswscanf",
+    "_fseeki64",
+    "_get_stream_buffer_pointers",
+    "_set_fmode",
+    "_wfopen",
+    "fclose",
+    "fflush",
+    "fgetc",
+    "fgetpos",
+    "fopen",
+    "fputc",
+    "fread",
+    "fseek",
+    "fsetpos",
+    "ftell",
+    "fwrite",
+    "rewind",
+    "setvbuf",
+    "ungetc"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-runtime-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "__p___argc",
+    "__p___argv",
+    "_c_exit",
+    "_cexit",
+    "_configure_narrow_argv",
+    "_crt_atexit",
+    "_errno",
+    "_exit",
+    "_get_errno",
+    "_get_narrow_winmain_command_line",
+    "_initialize_narrow_environment",
+    "_initialize_onexit_table",
+    "_initterm",
+    "_initterm_e",
+    "_invalid_parameter_noinfo",
+    "_invalid_parameter_noinfo_noreturn",
+    "_register_onexit_function",
+    "_register_thread_local_exe_atexit_callback",
+    "_seh_filter_exe",
+    "_set_app_type",
+    "_set_errno",
+    "_set_invalid_parameter_handler",
+    "abort",
+    "exit",
+    "terminate"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-locale-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "_configthreadlocale",
+    "localeconv"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-time-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "_difftime64",
+    "_ftime64",
+    "_gmtime64",
+    "_gmtime64_s",
+    "_localtime64_s",
+    "_mkgmtime64",
+    "_mktime64",
+    "_time64",
+    "strftime"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-math-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "__setusermatherr",
+    "_dtest",
+    "_fdsign",
+    "_fdtest",
+    "acos",
+    "acosf",
+    "asin",
+    "asinf",
+    "atan",
+    "atan2",
+    "atan2f",
+    "atanf",
+    "cbrtf",
+    "ceilf",
+    "cos",
+    "cosf",
+    "erff",
+    "exp",
+    "exp2",
+    "exp2f",
+    "expf",
+    "fmod",
+    "fmodf",
+    "log",
+    "log10f",
+    "log2",
+    "log2f",
+    "logf",
+    "lroundf",
+    "modf",
+    "modff",
+    "nextafterf",
+    "nexttowardf",
+    "pow",
+    "powf",
+    "remainderf",
+    "sin",
+    "sinf",
+    "sinhf",
+    "tan",
+    "tanf"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-convert-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "_itoa",
+    "_strtoi64",
+    "_strtoui64",
+    "atof",
+    "atoi",
+    "atoll",
+    "strtod",
+    "strtof",
+    "strtol",
+    "strtoll",
+    "strtoul",
+    "strtoull"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-filesystem-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "_lock_file",
+    "_unlock_file",
+    "_wstat64",
+    "remove"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-string-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "_stricmp",
+    "_strnicmp",
+    "_wcsicoll",
+    "_wcsnicmp",
+    "isalnum",
+    "isalpha",
+    "isdigit",
+    "islower",
+    "isspace",
+    "isxdigit",
+    "strcat",
+    "strcat_s",
+    "strcmp",
+    "strcpy",
+    "strcpy_s",
+    "strcspn",
+    "strlen",
+    "strncat",
+    "strncmp",
+    "strncpy",
+    "strncpy_s",
+    "strpbrk",
+    "strtok",
+    "strtok_s",
+    "tolower",
+    "toupper",
+    "wcscat_s",
+    "wcscmp",
+    "wcscoll",
+    "wcslen",
+    "wcsncpy"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-utility-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "bsearch",
+    "qsort",
+    "rand",
+    "srand"
+   ],
+   "route": "windows"
+  },
+  {
+   "dll": "api-ms-win-crt-heap-l1-1-0.dll",
+   "delay": false,
+   "functions": [
+    "_set_new_mode",
+    "calloc",
+    "free",
+    "malloc",
+    "realloc"
+   ],
+   "route": "windows"
+  }
+ ]
+}

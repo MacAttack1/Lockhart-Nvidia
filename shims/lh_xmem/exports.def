@@ -1,0 +1,16 @@
+LIBRARY "xmem.dll"
+EXPORTS
+    XMemAlloc=lh_XMemAlloc
+    XMemAllocDefault=lh_XMemAllocDefault
+    XMemAllocatePhysicalPages=lh_XMemAllocatePhysicalPages
+    XMemFree=lh_XMemFree
+    XMemFreeDefault=lh_XMemFreeDefault
+    XMemFreePhysicalPages=lh_XMemFreePhysicalPages
+    XMemGetWorkingSetStatistics=lh_XMemGetWorkingSetStatistics
+    XMemIsToolsMemAvailable=lh_XMemIsToolsMemAvailable
+    XMemMapPhysicalPages=lh_XMemMapPhysicalPages
+    XMemMapPhysicalPagesScatter=lh_XMemMapPhysicalPagesScatter
+    XMemTransferMemory=lh_XMemTransferMemory
+    XMemVirtualAlloc=lh_XMemVirtualAlloc
+    LockhartDescribe=lh_LockhartDescribe
+    LockhartLookup=lh_LockhartLookup

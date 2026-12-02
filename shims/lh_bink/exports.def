@@ -1,0 +1,25 @@
+LIBRARY "Bink2Scarlett.dll"
+EXPORTS
+    BinkClose=lh_stub_0
+    BinkDoFrame=lh_stub_1
+    BinkDoFrameAsyncMulti=lh_stub_2
+    BinkDoFrameAsyncWait=lh_stub_3
+    BinkFreeGlobals=lh_stub_4
+    BinkGetFrameBuffersInfo=lh_stub_5
+    BinkGetKeyFrame=lh_stub_6
+    BinkGetPlatformInfo=lh_stub_7
+    BinkGoto=lh_stub_8
+    BinkNextFrame=lh_stub_9
+    BinkOpenWithOptions=lh_stub_10
+    BinkPause=lh_stub_11
+    BinkRegisterFrameBuffers=lh_stub_12
+    BinkRequestStopAsyncThreadsMulti=lh_stub_13
+    BinkSetMemory=lh_stub_14
+    BinkSetOSFileCallbacks=lh_stub_15
+    BinkSetSoundSystem=lh_stub_16
+    BinkSetVolume=lh_stub_17
+    BinkSetWillLoop=lh_stub_18
+    BinkShouldSkip=lh_stub_19
+    BinkStartAsyncThread=lh_stub_20
+    BinkWait=lh_stub_21
+    BinkWaitStopAsyncThreadsMulti=lh_stub_22

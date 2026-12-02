@@ -1,0 +1,8 @@
+LIBRARY "lockhart_xgameruntime.dll"
+EXPORTS
+    InitializeApiImpl=lh_InitializeApiImpl
+    InitializeApiImplEx=lh_InitializeApiImplEx
+    InitializeApiImplEx2=lh_InitializeApiImplEx2
+    QueryApiImpl=lh_QueryApiImpl
+    UninitializeApiImpl=lh_UninitializeApiImpl
+    XErrorReport=lh_XErrorReport

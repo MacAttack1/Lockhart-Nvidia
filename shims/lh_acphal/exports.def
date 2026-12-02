@@ -1,0 +1,11 @@
+LIBRARY "AcpHal.dll"
+EXPORTS
+    AcpHalAllocateShapeContexts=lh_AcpHalAllocateShapeContexts
+    AcpHalCreate=lh_AcpHalCreate
+    AcpHalReleaseShapeContexts=lh_AcpHalReleaseShapeContexts
+    ApuAlloc=lh_ApuAlloc
+    ApuCreateHeap=lh_ApuCreateHeap
+    ApuFree=lh_ApuFree
+    ApuIsVirtualAddressValid=lh_ApuIsVirtualAddressValid
+    ApuMapApuAddress=lh_ApuMapApuAddress
+    ApuMapVirtualAddress=lh_ApuMapVirtualAddress

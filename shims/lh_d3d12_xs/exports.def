@@ -1,0 +1,7 @@
+LIBRARY "d3d12_xs.dll"
+EXPORTS
+    D3D12ConfigureVirtualMemoryX=lh_D3D12ConfigureVirtualMemoryX
+    D3D12SerializeVersionedRootSignature=lh_D3D12SerializeVersionedRootSignature
+    D3D12XboxCreateDevice=lh_D3D12XboxCreateDevice
+    LockhartFootprints=lh_LockhartFootprints
+    LockhartResourceTiling=lh_LockhartResourceTiling

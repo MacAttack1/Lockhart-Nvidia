@@ -1,0 +1,7 @@
+LIBRARY "xapu.dll"
+EXPORTS
+    XApuConnect=lh_XApuConnect
+    XApuDequeueResult=lh_XApuDequeueResult
+    XApuDisconnect=lh_XApuDisconnect
+    XApuEnqueueCommand=lh_XApuEnqueueCommand
+    XApuGetResultCount=lh_XApuGetResultCount

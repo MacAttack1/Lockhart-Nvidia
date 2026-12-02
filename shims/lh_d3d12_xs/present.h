@@ -1,0 +1,273 @@
+// present.h - queue #32 PresentX: show the game's finished frame in its window.
+// Included inside d3d12.cpp's anonymous namespace, after QueueData, res_real() and dxgi_factory().
+//
+// PresentX(planes, D3D12XBOX_PRESENT_PLANE_PARAMETERS* planes, D3D12XBOX_PRESENT_PARAMETERS*).
+// Each plane starts { UINT64 token; UINT resourceCount; ID3D12Resource* const* resources; }
+// (VIctory crates/victory-gpu/src/queue.rs Plane / RetailPlane, 72 bytes a plane). Plane 0's
+// first resource is the frame.
+//
+// The game's own window ("Americas") never pumps messages on PC (on the console nothing needs
+// it), so anything that sends it a message from another thread - GetWindowText, DXGI swap-chain
+// creation - blocks forever; the render thread then stalls and the game's watchdog crashes on
+// purpose after 30 s (game+0x2215c35, a write to address 0). So Lockhart shows frames in a
+// window of its own, run by its own thread with a message loop, and hides the game's window
+// (ShowWindowAsync only posts). Closing Lockhart's window ends the game.
+// Lockhart keeps a DXGI flip-model swap chain on that window, sized and formatted like the
+// frame resource (the window stretches it),
+// and per present copies the resource into the current swap-chain buffer on the same queue,
+// then presents. The game's resources live in COMMON state on the PC side (its barriers are not
+// replayed yet), from which a texture is promoted to COPY_SOURCE implicitly.
+// LH_NO_PRESENT=1 turns this off.
+
+struct Presenter {
+    HWND hwnd = nullptr;
+    IDXGISwapChain3* swap = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    UINT width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    ID3D12CommandAllocator* alloc[3] = {};
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    UINT64 slotValue[3] = {}, next = 1;
+    HANDLE event = nullptr;
+    UINT slot = 0;
+    bool broken = false;
+};
+Presenter g_present;
+SRWLOCK g_presentLock = SRWLOCK_INIT;
+
+BOOL CALLBACK present_hide_game_windows(HWND h, LPARAM own) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == GetCurrentProcessId() && h != (HWND)own && IsWindowVisible(h) && !GetWindow(h, GW_OWNER)) {
+        wchar_t title[128] = L"";
+        InternalGetWindowText(h, title, 128);  // reads the title without sending a message
+        lh::log("present: hiding the game's own window %p \"%ls\" (it does not answer messages on PC)", (void*)h, title);
+        ShowWindowAsync(h, SW_HIDE);
+    }
+    return TRUE;
+}
+
+LRESULT CALLBACK present_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+        case WM_CLOSE:
+            lh::log("present: window closed - ending the game");
+            TerminateProcess(GetCurrentProcess(), 0);
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;  // the swap chain paints everything
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+// Lockhart's window, made on its own thread so it always answers messages.
+HWND present_window(UINT width, UINT height) {
+    static HWND hwnd = [&] {
+        struct Start { UINT w, h; HANDLE ready; HWND out; } st{width, height, CreateEventW(nullptr, TRUE, FALSE, nullptr), nullptr};
+        HANDLE t = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            Start* st = (Start*)p;
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = present_wndproc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
+            wc.lpszClassName = L"LockhartGameWindow";
+            RegisterClassExW(&wc);
+            // 1280x720 client area (or the frame's, if smaller), centred on the primary screen.
+            UINT cw = st->w < 1280 ? st->w : 1280, ch = st->w ? (UINT)((uint64_t)cw * st->h / st->w) : 720;
+            RECT r{0, 0, (LONG)cw, (LONG)ch};
+            AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+            int ww = r.right - r.left, wh = r.bottom - r.top;
+            int x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
+            st->out = CreateWindowExW(0, wc.lpszClassName, L"Lockhart", WS_OVERLAPPEDWINDOW, x > 0 ? x : 0, y > 0 ? y : 0,
+                                      ww, wh, nullptr, nullptr, wc.hInstance, nullptr);
+            if (st->out) {
+                ShowWindow(st->out, SW_SHOW);
+                SetForegroundWindow(st->out);
+            }
+            SetEvent(st->ready);
+            if (!st->out) return 1;
+            MSG m;
+            while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            return 0;
+        }, &st, 0, nullptr);
+        if (t) {
+            WaitForSingleObject(st.ready, 5000);
+            CloseHandle(t);
+        }
+        CloseHandle(st.ready);
+        if (st.out) {
+            lh::log("present: Lockhart window %p (game frames are shown here)", (void*)st.out);
+            EnumWindows(present_hide_game_windows, (LPARAM)st.out);
+        } else {
+            lh::log("present: could not create Lockhart's window (error %lu)", GetLastError());
+        }
+        return st.out;
+    }();
+    return hwnd;
+}
+
+DXGI_FORMAT present_format(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+void present_release(Presenter& p) {
+    if (p.fence && p.event && p.queue) {  // let everything in flight finish first
+        p.queue->Signal(p.fence, p.next);
+        if (p.fence->GetCompletedValue() < p.next && SUCCEEDED(p.fence->SetEventOnCompletion(p.next, p.event)))
+            WaitForSingleObject(p.event, 2000);
+        p.next++;
+    }
+    if (p.swap) p.swap->Release();
+    p.swap = nullptr;
+    p.queue = nullptr;
+    p.width = p.height = 0;
+}
+
+// Returns false (and logs once per reason) when this frame can't be shown.
+bool present_setup(Presenter& p, ID3D12CommandQueue* queue, const D3D12_RESOURCE_DESC& d, DXGI_FORMAT f) {
+    if (!p.hwnd) {
+        p.hwnd = present_window((UINT)d.Width, d.Height);
+        if (!p.hwnd) {
+            p.broken = true;
+            return false;
+        }
+    }
+    ID3D12Device* dev = g_pcDevice;
+    if (!dev) return false;
+    if (!p.list) {
+        for (auto& a : p.alloc)
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&a)))
+                return false;
+        if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, p.alloc[0], nullptr,
+                                          __uuidof(ID3D12GraphicsCommandList), (void**)&p.list)))
+            return false;
+        p.list->Close();
+        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&p.fence))) return false;
+        p.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    if (p.swap && p.queue != queue) present_release(p);
+    if (p.swap && (p.width != (UINT)d.Width || p.height != d.Height || p.format != f)) {
+        present_release(p);  // simplest correct resize: a new swap chain
+    }
+    if (!p.swap) {
+        IDXGIFactory2* f2 = nullptr;
+        IDXGIFactory1* f1 = dxgi_factory();
+        if (!f1 || FAILED(f1->QueryInterface(__uuidof(IDXGIFactory2), (void**)&f2))) return false;
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        sd.Width = (UINT)d.Width;
+        sd.Height = d.Height;
+        sd.Format = f;
+        sd.SampleDesc.Count = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.BufferCount = 3;
+        sd.Scaling = DXGI_SCALING_STRETCH;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        IDXGISwapChain1* sc1 = nullptr;
+        HRESULT hr = f2->CreateSwapChainForHwnd(queue, p.hwnd, &sd, nullptr, nullptr, &sc1);
+        if (SUCCEEDED(hr)) {
+            hr = sc1->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&p.swap);
+            sc1->Release();
+            f2->MakeWindowAssociation(p.hwnd, DXGI_MWA_NO_ALT_ENTER);
+        }
+        f2->Release();
+        if (FAILED(hr) || !p.swap) {
+            lh::log("present: CreateSwapChainForHwnd(%ux%u, format %d) failed 0x%08lX", sd.Width, sd.Height, (int)f,
+                    (unsigned long)hr);
+            p.swap = nullptr;
+            p.broken = true;
+            return false;
+        }
+        p.queue = queue;
+        p.width = sd.Width;
+        p.height = sd.Height;
+        p.format = f;
+        lh::log("present: swap chain %ux%u, format %d, on the game's queue", sd.Width, sd.Height, (int)f);
+    }
+    return true;
+}
+
+void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource) {
+    static const bool off = [] {
+        char v[8] = {};
+        return GetEnvironmentVariableA("LH_NO_PRESENT", v, sizeof(v)) && v[0] == '1';
+    }();
+    if (off || !queue) return;
+    static volatile LONG why = 0;
+    ID3D12Resource* src = res_real(xboxResource);
+    if (!src) {
+        if (InterlockedIncrement(&why) <= 3) lh::log("present: plane 0 has no resource Lockhart knows (%p)", xboxResource);
+        return;
+    }
+    if (qd.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        if (InterlockedIncrement(&why) <= 3) lh::log("present: PresentX on a queue of type %d - not shown", (int)qd.Type);
+        return;
+    }
+    D3D12_RESOURCE_DESC d = src->GetDesc();
+    DXGI_FORMAT f = present_format(d.Format);
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 || f == DXGI_FORMAT_UNKNOWN) {
+        if (InterlockedIncrement(&why) <= 3)
+            lh::log("present: frame resource %llux%u, format %d, %u samples can't be shown yet", d.Width, d.Height,
+                    (int)d.Format, d.SampleDesc.Count);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_presentLock);
+    Presenter& p = g_present;
+    if (!p.broken && present_setup(p, queue, d, f)) {
+        UINT s = p.slot;
+        if (p.fence->GetCompletedValue() < p.slotValue[s] && SUCCEEDED(p.fence->SetEventOnCompletion(p.slotValue[s], p.event)))
+            WaitForSingleObject(p.event, 1000);
+        ID3D12Resource* bb = nullptr;
+        if (SUCCEEDED(p.alloc[s]->Reset()) && SUCCEEDED(p.list->Reset(p.alloc[s], nullptr)) &&
+            SUCCEEDED(p.swap->GetBuffer(p.swap->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb))) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = bb;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            p.list->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION dst{}, from{};
+            dst.pResource = bb;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            from.pResource = src;
+            from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            p.list->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            p.list->ResourceBarrier(1, &b);
+            p.list->Close();
+            ID3D12CommandList* lists[] = {p.list};
+            queue->ExecuteCommandLists(1, lists);
+            HRESULT hr = p.swap->Present(0, 0);
+            p.slotValue[s] = p.next;
+            queue->Signal(p.fence, p.next++);
+            p.slot = (s + 1) % 3;
+            if (FAILED(hr)) {
+                static volatile LONG bad = 0;
+                if (InterlockedIncrement(&bad) <= 5) lh::log("present: Present failed 0x%08lX", (unsigned long)hr);
+                if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) p.broken = true;
+            }
+        } else {
+            p.list->Close();
+        }
+        if (bb) bb->Release();
+    }
+    ReleaseSRWLockExclusive(&g_presentLock);
+}

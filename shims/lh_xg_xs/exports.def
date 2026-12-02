@@ -1,0 +1,4 @@
+LIBRARY "xg_xs.dll"
+EXPORTS
+    XGCreateTextureComputer=lh_XGCreateTextureComputer
+    XGSuggestSwizzleMode=lh_XGSuggestSwizzleMode

@@ -1,0 +1,3075 @@
+// lh_d3d12_xs - replacement for the Xbox Series Direct3D 12 runtime (d3d12_xs.dll).
+//
+// The game imports three functions (call sites in game_scarlett_master.exe 1.0.2.1):
+//   D3D12ConfigureVirtualMemoryX(config*)      game+0x1e1cfe0, early in graphics memory setup;
+//                                              the game int3s (asserts) if it fails.
+//   D3D12XboxCreateDevice(adapter, params*, riid, device**)
+//                                              game+0x24785b7, adapter = NULL; fails -> error path.
+//   D3D12SerializeVersionedRootSignature(desc*, blob**, errorBlob**)
+//                                              same public signature as on PC (learn.microsoft.com).
+//
+// Stage 1 (now): serialization forwards to the PC d3d12.dll; the virtual-memory call succeeds
+// and logs its config; device creation hands back a probe so the first device methods the game
+// uses are logged. Stage 2: a real ID3D12Device wrapper over the PC runtime.
+#include "stub_runtime.h"
+#include "probe.h"
+#include "../../common/xboxpaths.h"
+#include "vsh.h"
+#include "rect_gs.h"
+#include <d3d12.h>
+#include <dxgi1_2.h>
+#include <dxgi1_4.h>
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <cstring>
+// Microsoft's shader compiler interface (Windows SDK), for the rectangle geometry stage.
+#if __has_include(<dxcapi.h>)
+#include <dxcapi.h>
+#define LH_HAVE_DXC 1
+#else
+#define LH_HAVE_DXC 0
+#endif
+
+namespace {
+
+void log_guid(const char* what, const void* p) {
+    if (!p) {
+        lh::log("  %s: (null)", what);
+        return;
+    }
+    auto g = (const uint8_t*)p;
+    lh::log("  %s: {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", what, *(const unsigned long*)g,
+            *(const unsigned short*)(g + 4), *(const unsigned short*)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13],
+            g[14], g[15]);
+}
+
+void log_dwords(const char* what, const void* p, int count) {
+    if (!p) return;
+    auto d = (const uint32_t*)p;
+    char line[512];
+    int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "  %s:", what);
+    for (int i = 0; i < count && n > 0 && n < (int)sizeof(line) - 12; i++)
+        n += _snprintf_s(line + n, sizeof(line) - n, _TRUNCATE, " %08x", d[i]);
+    lh::log("%s", line);
+}
+
+HMODULE pc_d3d12() {
+    static HMODULE m = [] {
+        wchar_t path[MAX_PATH];
+        GetSystemDirectoryW(path, MAX_PATH);
+        wcscat_s(path, L"\\d3d12.dll");
+        HMODULE h = LoadLibraryW(path);
+        if (!h) lh::log("d3d12: could not load %ls (error %lu)", path, GetLastError());
+        return h;
+    }();
+    return m;
+}
+
+}  // namespace
+
+LH_EXPORT(lh_D3D12ConfigureVirtualMemoryX, "D3D12ConfigureVirtualMemoryX")
+extern "C" HRESULT WINAPI lh_D3D12ConfigureVirtualMemoryX(const void* config) {
+    // The game zeroes a 32-byte structure and fills in a count at +4 before this call. On PC the
+    // GPU shares our process address space through the D3D12 runtime, so there is nothing to
+    // reserve up front; record what was asked for.
+    lh::log("D3D12ConfigureVirtualMemoryX -> S_OK");
+    log_dwords("config", config, 8);
+    return S_OK;
+}
+
+LH_EXPORT(lh_D3D12SerializeVersionedRootSignature, "D3D12SerializeVersionedRootSignature")
+extern "C" HRESULT WINAPI lh_D3D12SerializeVersionedRootSignature(const void* desc, void** blob, void** errorBlob) {
+    typedef HRESULT(WINAPI * Fn)(const void*, void**, void**);
+    static Fn real = pc_d3d12() ? (Fn)GetProcAddress(pc_d3d12(), "D3D12SerializeVersionedRootSignature") : nullptr;
+    if (!real) return E_NOTIMPL;
+    HRESULT hr = real(desc, blob, errorBlob);
+    if (FAILED(hr)) {
+        lh::log("D3D12SerializeVersionedRootSignature failed 0x%08lX", (unsigned long)hr);
+        if (errorBlob && *errorBlob) {
+            // ID3DBlob: vtable slot 3 = GetBufferPointer
+            auto vt = *(void***)*errorBlob;
+            auto text = ((const char* (WINAPI*)(void*))vt[3])(*errorBlob);
+            if (text) lh::log("  %s", text);
+        }
+    }
+    return hr;
+}
+
+// ------------------------------------------------------------------ device (Stage 2 begins)
+// The Xbox ID3D12Device keeps the PC method order (checked at game+0x2478731: slot 26
+// GetCustomHeapProperties(node 1, heap types 1/2/3); game+0x247878a: slot 8
+// CreateCommandQueue(desc, riid, &queue)), so each slot is implemented on top of a real PC
+// device as the game reaches it. Methods returning a structure are called Xbox-style as
+// fn(&result, device, args...) and are written that way here - but some call sites (game+0x501f80e,
+// resource GetDesc) use the C++ member order fn(device, &result, ...). order_sret() looks at
+// which of the two is our object and swaps them when needed.
+namespace {
+
+ID3D12Device* g_pcDevice;
+
+// The PC device was removed (DXGI_ERROR_DEVICE_REMOVED 0x887A0005 and friends): say why, once.
+// DRED (enabled at device creation) adds the GPU page-fault address and, per command list, how
+// far the GPU got (auto-breadcrumbs); the debug layer's stored messages come last.
+void log_last_debug_messages(int count);
+void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r);
+bool recording_on();                                                         // record.h
+void note_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r);  // record.h
+void record_report(LONG64 presents);                                        // record.h
+void copy_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE to, D3D12_CPU_DESCRIPTOR_HANDLE from);  // record.h
+void report_removed(const char* where) {
+    static volatile LONG once = 0;
+    ID3D12Device* dev = g_pcDevice;
+    if (!dev) return;
+    HRESULT reason = dev->GetDeviceRemovedReason();
+    if (reason == S_OK || InterlockedExchange(&once, 1)) return;
+    lh::log("d3d12: DEVICE REMOVED (noticed at %s): reason 0x%08lX%s", where, (unsigned long)reason,
+            reason == (HRESULT)0x887A0006 ? " (hung: a GPU job ran too long)"
+            : reason == (HRESULT)0x887A0007 ? " (reset)"
+            : reason == (HRESULT)0x887A0020 ? " (driver internal error)"
+            : reason == (HRESULT)0x887A0005 ? " (removed)" : "");
+    log_last_debug_messages(12);  // with the debug layer: what the runtime objected to last
+    ID3D12DeviceRemovedExtendedData* dred = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData), (void**)&dred))) {
+        D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
+        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf)) && pf.PageFaultVA) {
+            lh::log("  GPU page fault at GPU address 0x%llx", (unsigned long long)pf.PageFaultVA);
+            int k = 0;
+            for (auto* a = pf.pHeadExistingAllocationNode; a && k < 8; a = a->pNext, k++)
+                lh::log("    live allocation there: %s (type %d)", a->ObjectNameA ? a->ObjectNameA : "(unnamed)", (int)a->AllocationType);
+            k = 0;
+            for (auto* a = pf.pHeadRecentFreedAllocationNode; a && k < 8; a = a->pNext, k++)
+                lh::log("    recently freed there: %s (type %d)", a->ObjectNameA ? a->ObjectNameA : "(unnamed)", (int)a->AllocationType);
+        }
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
+        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc))) {
+            int k = 0;
+            for (auto* n = bc.pHeadAutoBreadcrumbNode; n && k < 16; n = n->pNext) {
+                UINT done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+                if (done >= n->BreadcrumbCount) continue;  // finished lists are not the culprit
+                k++;
+                lh::log("  unfinished command list %s on queue %s: %u of %u operations done",
+                        n->pCommandListDebugNameA ? n->pCommandListDebugNameA : "(unnamed)",
+                        n->pCommandQueueDebugNameA ? n->pCommandQueueDebugNameA : "(unnamed)", done, n->BreadcrumbCount);
+                if (n->pCommandHistory && done < n->BreadcrumbCount)
+                    lh::log("    stopped at operation #%u (D3D12_AUTO_BREADCRUMB_OP %d)", done, (int)n->pCommandHistory[done]);
+            }
+        }
+        dred->Release();
+    }
+    ID3D12InfoQueue* q = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&q))) {
+        UINT64 n = q->GetNumStoredMessages();
+        for (UINT64 i = n > 40 ? n - 40 : 0; i < n; i++) {
+            SIZE_T len = 0;
+            q->GetMessage(i, nullptr, &len);
+            std::vector<uint8_t> buf(len);
+            auto m = (D3D12_MESSAGE*)buf.data();
+            if (SUCCEEDED(q->GetMessage(i, m, &len))) lh::log("    d3d12 debug: %s", m->pDescription);
+        }
+        q->Release();
+    }
+}
+
+template <class T> void order_sret(T*& ret, void*& self) {
+    if (lh::is_probe(ret) && !lh::is_probe(self)) {
+        void* object = (void*)ret;
+        ret = (T*)self;
+        self = object;
+    }
+}
+
+struct DeviceData {
+    ID3D12Device* real;
+};
+struct QueueData {
+    ID3D12CommandQueue* real;
+    D3D12_COMMAND_QUEUE_DESC desc;
+    ID3D12Fence* done;            // record.h: each submission is waited for (made on first use)
+    volatile LONG64 doneValue;
+};
+struct FenceData {
+    ID3D12Fence* real;
+    alignas(8) volatile UINT64 mirror;  // #12: the console hands out the value's address
+    UINT flags;
+    volatile LONG watched;
+};
+struct UnknownData {  // allocators, command signatures: just hold the real object
+    IUnknown* real;
+};
+struct ListState;
+struct ListData {
+    ID3D12GraphicsCommandList* real;
+    ListState* state;  // command_list.h, made on first use
+};
+
+template <class T> T* data(void* self) { return (T*)lh::probe_data(self); }
+
+void** g_queueVt;
+void** g_fenceVt;
+void** g_allocVt;
+void** g_listVt;
+void** g_sigVt;
+
+// Every wrapped Xbox object keeps its real PC object as the first field of its data.
+// Anything that is not one of our objects gives nullptr (the game passes stray values where
+// an object may be; see res_real).
+void note_not_ours(void* p) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 8) lh::log("  (object argument %p is not a Lockhart object - treated as none)", p);
+}
+IUnknown* real_of(void* wrapped) {
+    if (!wrapped) return nullptr;
+    if (!lh::is_probe(wrapped)) { note_not_ours(wrapped); return nullptr; }
+    return *(IUnknown**)lh::probe_data(wrapped);
+}
+ID3D12Fence* fence_of(void* wrapped) {
+    if (!wrapped) return nullptr;
+    if (!lh::is_probe(wrapped)) { note_not_ours(wrapped); return nullptr; }
+    return data<FenceData>(wrapped)->real;
+}
+
+// ---- ID3D12Object slot 6 SetName, shared by all wrappers
+HRESULT WINAPI Object_SetName(void* self, const wchar_t* name) {
+    auto o = (ID3D12Object*)real_of(self);
+    return o ? o->SetName(name) : S_OK;
+}
+
+// ---- fence: PC slots 8 GetCompletedValue, 9 SetEventOnCompletion, 10 Signal, 11 GetCreationFlags;
+// console slot 12 GetGPUVirtualAddress (VIctory fence.rs: the value's address; GPU addresses
+// are CPU addresses there, and the game spins on it with MONITORX/MWAITX at game+0x4fb0bd7).
+// PC fence values are not in CPU memory, so each fence keeps a mirror. Once the game has asked
+// for the address, a watcher thread copies the real completed value into the mirror; CPU
+// Signal and GetCompletedValue update it too. The larger of the two is the value (a command
+// list may also write the mirror directly, as the console's bottom-of-pipe writes do).
+void raise_mirror(FenceData* d, UINT64 v) {
+    UINT64 cur = d->mirror;
+    while (v > cur) {
+        UINT64 seen = (UINT64)InterlockedCompareExchange64((volatile LONG64*)&d->mirror, (LONG64)v, (LONG64)cur);
+        if (seen == cur) break;
+        cur = seen;
+    }
+}
+SRWLOCK g_watchLock = SRWLOCK_INIT;
+std::vector<FenceData*>* g_watched;
+DWORD WINAPI fence_watcher(void*) {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    for (;;) {
+        AcquireSRWLockShared(&g_watchLock);
+        for (FenceData* d : *g_watched) raise_mirror(d, d->real->GetCompletedValue());
+        ReleaseSRWLockShared(&g_watchLock);
+        LARGE_INTEGER due;
+        due.QuadPart = -2500;  // 250 us
+        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+        else Sleep(1);
+    }
+}
+UINT64 WINAPI Fence_GetCompletedValue(void* self) {
+    FenceData* d = data<FenceData>(self);
+    raise_mirror(d, d->real->GetCompletedValue());
+    return d->mirror;
+}
+HRESULT WINAPI Fence_SetEventOnCompletion(void* self, UINT64 value, HANDLE event) {
+    FenceData* d = data<FenceData>(self);
+    if (d->mirror >= value) return event ? (SetEvent(event), S_OK) : S_OK;
+    return d->real->SetEventOnCompletion(value, event);
+}
+HRESULT WINAPI Fence_Signal(void* self, UINT64 value) {
+    FenceData* d = data<FenceData>(self);
+    HRESULT hr = d->real->Signal(value);
+    if (SUCCEEDED(hr)) {
+        if (value < d->mirror) InterlockedExchange64((volatile LONG64*)&d->mirror, (LONG64)value);  // a CPU signal may lower it
+        else raise_mirror(d, value);
+    }
+    return hr;
+}
+UINT WINAPI Fence_GetCreationFlags(void* self) { return data<FenceData>(self)->flags; }
+UINT64 WINAPI Fence_GetGPUVirtualAddress(void* self) {
+    FenceData* d = data<FenceData>(self);
+    if (!InterlockedExchange(&d->watched, 1)) {
+        raise_mirror(d, d->real->GetCompletedValue());
+        AcquireSRWLockExclusive(&g_watchLock);
+        if (!g_watched) {
+            g_watched = new std::vector<FenceData*>;
+            CloseHandle(CreateThread(nullptr, 0, fence_watcher, nullptr, 0, nullptr));
+            lh::log("fence #12 GetGPUVirtualAddress: fence values mirrored in CPU memory (watcher thread started)");
+        }
+        g_watched->push_back(d);
+        ReleaseSRWLockExclusive(&g_watchLock);
+    }
+    return (UINT64)&d->mirror;
+}
+
+// ---- command queue: PC slots 14 Signal, 15 Wait, 16 GetTimestampFrequency
+HRESULT WINAPI Queue_Signal(void* self, void* fence, UINT64 value) {
+    ID3D12Fence* f = fence_of(fence);
+    return f ? data<QueueData>(self)->real->Signal(f, value) : E_INVALIDARG;
+}
+HRESULT WINAPI Queue_Wait(void* self, void* fence, UINT64 value) {
+    ID3D12Fence* f = fence_of(fence);
+    return f ? data<QueueData>(self)->real->Wait(f, value) : E_INVALIDARG;
+}
+// Console-only queue methods (VIctory queue.rs, newer layout).
+void WINAPI Queue_Marker(void*) {}
+HRESULT WINAPI Queue_ClockCalibration(void* self, UINT64* gpu, UINT64* cpu) {
+    if (!gpu || !cpu) return E_INVALIDARG;
+    return data<QueueData>(self)->real->GetClockCalibration(gpu, cpu);
+}
+HRESULT WINAPI Queue_SuspendX(void*, UINT) { return S_OK; }
+HRESULT WINAPI Queue_ResumeX(void*) { return S_OK; }
+void WINAPI Queue_GetDesc(void* self, D3D12_COMMAND_QUEUE_DESC* out) {
+    if (out) *out = data<QueueData>(self)->real->GetDesc();
+}
+// #31 CopyPageMappingsBatchX(count, batches, pool, poolPages, flags): tiled-resource page
+// mappings. shortcut: accepted, not applied yet (no tiled resources on the PC side).
+HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void*, uint64_t, UINT, UINT) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 4) lh::log("queue #31 CopyPageMappingsBatchX(%u batches) - not applied yet", count);
+    return S_OK;
+}
+// #32 PresentX(planes, plane parameters, parameters): the frame is finished. Plane 0's first
+// resource is copied to the game's window (present.h). Only what the PC GPU has drawn into it
+// shows: the game's draws are not executed yet, so for now that is an empty frame.
+volatile LONG64 g_presents = 0;
+void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource);
+HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const void*) {
+    LONG64 k = InterlockedIncrement64(&g_presents);
+    report_removed("PresentX");  // cheap when the device is fine
+    if (k == 1 || k == 60 || k == 600 || k % 3600 == 0) {
+        lh::log("queue #32 PresentX #%lld (%u planes)", (long long)k, planes);
+        record_report(k);
+    }
+    // Plane 0 = { UINT64 token; UINT count; ID3D12Resource* const* resources; ... }
+    struct Plane { uint64_t token; uint32_t count; void* const* resources; };
+    void* frame = nullptr;
+    __try {
+        auto pl = (const Plane*)params;
+        if (planes && pl && pl->count && pl->resources) frame = pl->resources[0];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        frame = nullptr;
+    }
+    if (frame) present_frame(data<QueueData>(self)->real, data<QueueData>(self)->desc, frame);
+    return S_OK;
+}
+// #34 Signal2X(fence, value, bottom-of-pipe sync, top-of-pipe sync)
+HRESULT WINAPI Queue_Signal2X(void* self, void* fence, UINT64 value, const void*, const void*) { return Queue_Signal(self, fence, value); }
+void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists);
+// #35 ExecuteCommandLists2X(count, lists, token, flags)
+void WINAPI Queue_ExecuteCommandLists2X(void* self, UINT count, void* const* lists, uint64_t, UINT) {
+    Queue_ExecuteCommandLists(self, count, lists);
+}
+// #37 WaitX(fence, value, top-of-pipe sync)
+HRESULT WINAPI Queue_WaitX(void* self, void* fence, UINT64 value, const void*) { return Queue_Wait(self, fence, value); }
+volatile LONG64 g_queueTsFreq = 0;
+HRESULT WINAPI Queue_GetTimestampFrequency(void* self, UINT64* freq) {
+    HRESULT hr = data<QueueData>(self)->real->GetTimestampFrequency(freq);
+    if (SUCCEEDED(hr) && freq) InterlockedExchange64(&g_queueTsFreq, (LONG64)*freq);
+    return hr;
+}
+
+HRESULT WINAPI Device_CreateFence(void* self, UINT64 initial, D3D12_FENCE_FLAGS flags, REFIID, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* real = data<DeviceData>(self)->real;
+    static volatile LONG logged = 0;
+    if (InterlockedIncrement(&logged) <= 8) lh::log("device #36 CreateFence(initial %llu, flags 0x%x)", initial, (unsigned)flags);
+    if (!real) return E_FAIL;
+    // Keep only flags a PC fence accepts on a single GPU (SHARED is fine; cross-adapter is not).
+    D3D12_FENCE_FLAGS pc = (D3D12_FENCE_FLAGS)(flags & D3D12_FENCE_FLAG_SHARED);
+    ID3D12Fence* f = nullptr;
+    HRESULT hr = real->CreateFence(initial, pc, __uuidof(ID3D12Fence), (void**)&f);
+    if (FAILED(hr)) {
+        lh::log("  PC CreateFence failed 0x%08lX", (unsigned long)hr);
+        return hr;
+    }
+    void* obj = lh::make_probe_object("ID3D12Fence (Xbox)", g_fenceVt, sizeof(FenceData));
+    if (!obj) {
+        f->Release();
+        return E_OUTOFMEMORY;
+    }
+    data<FenceData>(obj)->real = f;
+    data<FenceData>(obj)->mirror = initial;
+    data<FenceData>(obj)->flags = (UINT)flags;
+    *out = obj;
+    return S_OK;
+}
+
+D3D12_HEAP_PROPERTIES* WINAPI Device_GetCustomHeapProperties(D3D12_HEAP_PROPERTIES* ret, void* self, UINT nodeMask,
+                                                             D3D12_HEAP_TYPE type) {
+    order_sret(ret, self);
+    ID3D12Device* real = data<DeviceData>(self)->real;
+    if (real) {
+        *ret = real->GetCustomHeapProperties(0, type);
+    } else {
+        *ret = D3D12_HEAP_PROPERTIES{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0, 1, 1};
+    }
+    static volatile LONG logged = 0;
+    if (InterlockedIncrement(&logged) <= 4)
+        lh::log("device #26 GetCustomHeapProperties(node %u, type %d) -> cpu page %d, pool %d", nodeMask, (int)type,
+                (int)ret->CPUPageProperty, (int)ret->MemoryPoolPreference);
+    return ret;
+}
+
+HRESULT WINAPI Device_CreateCommandQueue(void* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID, void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* real = data<DeviceData>(self)->real;
+    lh::log("device #8 CreateCommandQueue(type %d, priority %d, flags 0x%x, node mask 0x%x)", (int)desc->Type,
+            desc->Priority, (unsigned)desc->Flags, desc->NodeMask);
+    if (!real) return E_FAIL;
+    D3D12_COMMAND_QUEUE_DESC pc = *desc;
+    pc.Flags = (D3D12_COMMAND_QUEUE_FLAGS)(pc.Flags & D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT);
+    pc.NodeMask = 0;
+    if (pc.Priority != D3D12_COMMAND_QUEUE_PRIORITY_NORMAL && pc.Priority != D3D12_COMMAND_QUEUE_PRIORITY_HIGH)
+        pc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;  // global realtime needs admin rights on PC
+    ID3D12CommandQueue* q = nullptr;
+    HRESULT hr = real->CreateCommandQueue(&pc, __uuidof(ID3D12CommandQueue), (void**)&q);
+    if (FAILED(hr)) {
+        lh::log("  PC CreateCommandQueue failed 0x%08lX", (unsigned long)hr);
+        return hr;
+    }
+    void* obj = lh::make_probe_object("ID3D12CommandQueue (Xbox)", g_queueVt, sizeof(QueueData));
+    if (!obj) {
+        q->Release();
+        return E_OUTOFMEMORY;
+    }
+    data<QueueData>(obj)->real = q;
+    data<QueueData>(obj)->desc = pc;
+    *out = obj;
+    return S_OK;
+}
+
+// Xbox slot 48: creates further command queues, asking for IID_ID3D12CommandQueue with a 16-byte
+// desc {type, priority?, hardware queue index, 0}. The game (game+0x2478813 onwards) creates a
+// series of COMPUTE queues with index 1, 2, 3, ... PC GPUs schedule queues themselves, so each
+// becomes an ordinary PC queue of the requested type.
+HRESULT WINAPI Device_CreateCommandQueueX(void* self, const uint32_t* desc, REFIID riid, void** out) {
+    if (!out || !desc) return E_POINTER;
+    lh::log("device #48 create queue (Xbox): type %u, field1 %u, hardware index %u, field3 %u", desc[0], desc[1],
+            desc[2], desc[3]);
+    D3D12_COMMAND_QUEUE_DESC pc{};
+    pc.Type = (D3D12_COMMAND_LIST_TYPE)desc[0];
+    pc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    return Device_CreateCommandQueue(self, &pc, riid, out);
+}
+
+// Generic wrapper for objects whose methods aren't needed yet.
+template <class Data>
+HRESULT wrap(const char* name, void** vt, IUnknown* real, void** out) {
+    void* obj = lh::make_probe_object(name, vt, sizeof(Data));
+    if (!obj) {
+        real->Release();
+        return E_OUTOFMEMORY;
+    }
+    *(IUnknown**)lh::probe_data(obj) = real;
+    *out = obj;
+    return S_OK;
+}
+
+// Command allocator (Xbox): #8 Reset as on PC; #9 sets an allocation callback (VIctory
+// list.rs ALLOCATOR_FUNCTIONS: ignored, S_OK).
+HRESULT WINAPI Allocator_Reset(void* self) {
+    auto a = (ID3D12CommandAllocator*)real_of(self);
+    HRESULT hr = a ? a->Reset() : S_OK;
+    if (FAILED(hr)) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8) lh::log("allocator #8 Reset -> 0x%08lX (lists still in flight?)", (unsigned long)hr);
+    }
+    return S_OK;
+}
+HRESULT WINAPI Allocator_SetCallback(void*, void*, void*) { return S_OK; }
+
+// device #9 CreateCommandAllocator(type, riid, &allocator) - same as PC (game+0x2478b2d)
+HRESULT WINAPI Device_CreateCommandAllocator(void* self, D3D12_COMMAND_LIST_TYPE type, REFIID, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    ID3D12CommandAllocator* a = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), (void**)&a);
+    lh::log("device #9 CreateCommandAllocator(type %d) -> 0x%08lX", (int)type, (unsigned long)hr);
+    return FAILED(hr) ? hr : wrap<UnknownData>("ID3D12CommandAllocator (Xbox)", g_allocVt, a, out);
+}
+
+// device #73 create command list (Xbox form): (desc*, allocator, initial PSO, riid, &list)
+// desc is 16 bytes; the game passes {0, 2, 1, 0} with a DIRECT (0) allocator (game+0x2478b71),
+// so desc[0] is taken as the list type.
+HRESULT WINAPI Device_CreateCommandListX(void* self, const uint32_t* desc, void* allocator, void* pso, REFIID,
+                                         void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    lh::log("device #73 create command list: desc %u %u %u %u, allocator %p, pso %p", desc[0], desc[1], desc[2], desc[3],
+            allocator, pso);
+    if (pso) lh::log("  (initial pipeline state ignored for now)");
+    auto alloc = (ID3D12CommandAllocator*)real_of(allocator);
+    ID3D12GraphicsCommandList* list = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateCommandList(0, (D3D12_COMMAND_LIST_TYPE)desc[0], alloc, nullptr,
+                                                                 __uuidof(ID3D12GraphicsCommandList), (void**)&list);
+    if (FAILED(hr)) {
+        lh::log("  PC CreateCommandList failed 0x%08lX", (unsigned long)hr);
+        return hr;
+    }
+    return wrap<ListData>("ID3D12GraphicsCommandList (Xbox)", g_listVt, list, out);
+}
+
+#include "command_list.h"
+
+// SEH-guarded memory access for deferred list operations (game addresses).
+bool safe_write(uint64_t dst, const void* src, size_t n) {
+    __try {
+        memcpy((void*)dst, src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool safe_copy(uint64_t dst, uint64_t src, size_t n) {
+    __try {
+        memmove((void*)dst, (const void*)src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// queue #10 ExecuteCommandLists(count, lists) - unwrap to the real PC lists
+void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists) {
+    ID3D12CommandList* real[64];
+    UINT n = count < 64 ? count : 64;
+    for (UINT i = 0; i < n; i++) real[i] = (ID3D12CommandList*)real_of(lists[i]);
+    QueueData* q = data<QueueData>(self);
+    q->real->ExecuteCommandLists(n, real);
+    // With the game's work on the GPU (record.h), its bottom-of-pipe writes below tell it that
+    // work is finished - so it must be: wait for the submission first (VIctory waits for every
+    // submission too). A removed device completes every fence, so this cannot hang forever.
+    if (recording_on() && g_pcDevice) {
+        if (!q->done) {
+            ID3D12Fence* f = nullptr;
+            if (SUCCEEDED(g_pcDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&f)) &&
+                InterlockedCompareExchangePointer((void* volatile*)&q->done, f, nullptr) != nullptr)
+                f->Release();
+        }
+        if (q->done) {
+            const UINT64 v = (UINT64)InterlockedIncrement64(&q->doneValue);
+            q->real->Signal(q->done, v);
+            if (q->done->GetCompletedValue() < v) q->done->SetEventOnCompletion(v, nullptr);  // blocks until done
+            report_removed("ExecuteCommandLists (after the GPU ran the game's work)");
+        }
+    }
+    // The lists' bottom-of-pipe writes and memory copies, in order (command_list.h).
+    for (UINT i = 0; i < n; i++) run_deferred(lists[i]);
+}
+
+// Frame pacing (Xbox-only, set up by the function at game+0x247ab10). The game turns the display
+// refresh rate into a frame interval and calls:
+//   #78 SetFrameIntervalX(output = NULL, lengthInMicroseconds, periodInIntervals, flags)
+//   #79 ScheduleFrameEventX(type, offsetInMicroseconds, output = NULL, flags)
+// A failure aborts startup. PC has no equivalent (pacing happens at present time), so the values
+// are recorded for the frame-event timer the game will wait on later.
+volatile LONG g_frameIntervalUs = 16667, g_framePeriod = 1;
+
+HRESULT WINAPI Device_SetFrameIntervalX(void*, void* output, UINT lengthUs, UINT period, UINT flags) {
+    if (lengthUs) InterlockedExchange(&g_frameIntervalUs, (LONG)lengthUs);
+    if (period) InterlockedExchange(&g_framePeriod, (LONG)period);
+    lh::log("device #78 SetFrameIntervalX(output %p, length %u us, period %u, flags 0x%x) -> S_OK", output, lengthUs,
+            period, flags);
+    return S_OK;
+}
+
+HRESULT WINAPI Device_ScheduleFrameEventX(void*, uint64_t type, uint64_t offsetUs, uint64_t output, uint64_t flags) {
+    lh::log("device #79 ScheduleFrameEventX(type %llu, offset %llu us, output 0x%llx, flags 0x%llx) -> S_OK", type,
+            offsetUs, output, flags);
+    return S_OK;
+}
+
+// device #80 WaitFrameEventX(kind, timeoutMs, list, flags, &token) and #81
+// GetFrameStatisticsX(token, kinds, &count, out): the console's frame clock (VIctory
+// crates/victory-gpu/src/frame.rs wait/statistics). Ticks are absolute (start + whole
+// intervals) so lateness never accumulates; a wait for a tick that already passed ends at once
+// on that tick; a wait longer than the time-out sleeps the time-out and returns S_FALSE. The
+// origin event (kind 0) hands out the frame token (frames counted), also on a time-out when
+// flags & 2. Interval: 60 Hz (LH_FRAME_US overrides), not the console's 30 Hz request - the PC
+// paces at present time.
+LONG64 g_frameLast[8];
+volatile LONG64 g_frameToken = 0;
+SRWLOCK g_frameLock = SRWLOCK_INIT;
+
+uint64_t frame_interval_ns() {
+    static uint64_t ns = [] {
+        char v[32];
+        DWORD n = GetEnvironmentVariableA("LH_FRAME_US", v, sizeof(v));
+        uint64_t us = n && n < sizeof(v) ? strtoull(v, nullptr, 10) : 0;
+        return (us ? us : 16667) * 1000ull;
+    }();
+    return ns;
+}
+uint64_t now_ns() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    static LARGE_INTEGER start = [] { LARGE_INTEGER x; QueryPerformanceCounter(&x); return x; }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint64_t)((double)(t.QuadPart - start.QuadPart) * 1e9 / (double)f.QuadPart);
+}
+void precise_sleep_ns(uint64_t ns) {
+    if (!ns) return;
+    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(ns / 100);
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+    Sleep((DWORD)(ns / 1000000));
+}
+
+HRESULT WINAPI Device_WaitFrameEventX(void*, UINT kind, UINT timeoutMs, void*, UINT flags, uint64_t* token) {
+    const uint64_t interval = frame_interval_ns(), now = now_ns(), limit = (uint64_t)timeoutMs * 1000000ull;
+    LONG64& last = g_frameLast[kind < 8 ? kind : 7];
+    uint64_t tick = now / interval + 1;
+    AcquireSRWLockShared(&g_frameLock);
+    const uint64_t prev = (uint64_t)last;
+    ReleaseSRWLockShared(&g_frameLock);
+    if (tick < prev + 1) tick = prev + 1;
+    uint64_t at = tick * interval, wait = at > now ? at - now : 0;
+    if (limit >= wait && tick > prev + 1) {  // the event happened since the last wait ended
+        tick--;
+        wait = 0;
+    }
+    HRESULT hr;
+    if (wait > limit) {
+        precise_sleep_ns(limit);
+        hr = S_FALSE;
+    } else {
+        precise_sleep_ns(wait);
+        AcquireSRWLockExclusive(&g_frameLock);
+        if ((LONG64)tick > last) last = (LONG64)tick;
+        ReleaseSRWLockExclusive(&g_frameLock);
+        hr = S_OK;
+    }
+    if (kind == 0 && (hr == S_OK || (flags & 2))) {
+        LONG64 frame = InterlockedIncrement64(&g_frameToken);
+        if (token) *token = (uint64_t)frame;
+        if (frame == 1 || frame == 60 || frame == 600 || frame % 3600 == 0)
+            lh::log("device #80 WaitFrameEventX: frame %lld begun", (long long)frame);
+    }
+    return hr;
+}
+HRESULT WINAPI Device_GetFrameStatisticsX(void*, uint64_t, UINT, UINT* count, void*) {
+    if (count) *count = 0;
+    return S_OK;
+}
+
+// device #74: called right after the game maps physical pages into its GPU view
+// (game+0x1e6c2bb) as (address, page count, &handle) - the Xbox page-pool registration used for
+// tiled/sparse resources. On PC that memory is already ours through xmem's mapping; hand out a
+// handle and remember the range for the tiled-resource work later.
+volatile LONG64 g_nextPagePool = 1;
+HRESULT WINAPI Device_RegisterPagePoolX(void*, void* address, UINT pages, uint64_t* handle) {
+    uint64_t h = (uint64_t)InterlockedIncrement64(&g_nextPagePool);
+    if (handle) *handle = h;
+    lh::log("device #74 RegisterPagePoolX(%p, %u pages = %u MB) -> handle %llu", address, pages, pages >> 4,
+            (unsigned long long)h);
+    return S_OK;
+}
+
+// device #39 CreateQueryHeap(desc {type, count, nodeMask}, riid, &heap) - same as PC (game+0x2481b2b)
+HRESULT WINAPI Device_CreateQueryHeap(void* self, const D3D12_QUERY_HEAP_DESC* desc, REFIID, void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    D3D12_QUERY_HEAP_DESC pc = *desc;
+    pc.NodeMask = 0;
+    ID3D12QueryHeap* heap = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateQueryHeap(&pc, __uuidof(ID3D12QueryHeap), (void**)&heap);
+    lh::log("device #39 CreateQueryHeap(type %d, count %u) -> 0x%08lX", (int)desc->Type, desc->Count, (unsigned long)hr);
+    return FAILED(hr) ? hr : wrap<UnknownData>("ID3D12QueryHeap (Xbox)", g_sigVt, heap, out);
+}
+
+// device #15 GetDescriptorHandleIncrementSize(type) - PC values. The game asks for types 0-4;
+// PC has four heap types, so type 4 reuses the CBV/SRV/UAV size.
+UINT WINAPI Device_GetDescriptorHandleIncrementSize(void* self, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    D3D12_DESCRIPTOR_HEAP_TYPE t = (unsigned)type < 4 ? type : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    UINT size = data<DeviceData>(self)->real->GetDescriptorHandleIncrementSize(t);
+    lh::log("device #15 GetDescriptorHandleIncrementSize(%d) -> %u", (int)type, size);
+    return size;
+}
+
+// device #41 CreateCommandSignature(desc, rootSignature, riid, &signature) - same as PC
+HRESULT WINAPI Device_CreateCommandSignature(void* self, const D3D12_COMMAND_SIGNATURE_DESC* desc, void* root, REFIID,
+                                             void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    ID3D12CommandSignature* sig = nullptr;
+    HRESULT hr = data<DeviceData>(self)->real->CreateCommandSignature(desc, (ID3D12RootSignature*)real_of(root),
+                                                                      __uuidof(ID3D12CommandSignature), (void**)&sig);
+    lh::log("device #41 CreateCommandSignature(stride %u, %u arguments, first type %d) -> 0x%08lX", desc->ByteStride,
+            desc->NumArgumentDescs, desc->NumArgumentDescs ? (int)desc->pArgumentDescs[0].Type : -1, (unsigned long)hr);
+    if (FAILED(hr)) {
+        // Xbox-only argument types have no PC equivalent yet: hand back a stand-in so startup continues.
+        *out = lh::make_probe("ID3D12CommandSignature (Xbox, stand-in)");
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    return wrap<UnknownData>("ID3D12CommandSignature (Xbox)", g_sigVt, sig, out);
+}
+
+// ------------------------------------------------------------------ DXGI (display information)
+// After setting up queues the game (game+0x2481ca0) asks the device for IDXGIDevice, then calls
+// IDXGIDevice::GetAdapter (slot 7) and IDXGIAdapter::EnumOutputs(0) (slot 7) to read the display
+// modes and refresh rate. A PC D3D12 device has no IDXGIDevice, so Lockhart provides one that
+// returns the real DXGI adapter of the device's GPU. On laptops the built-in screen is usually
+// wired to the integrated GPU, so the discrete GPU reports no outputs: EnumOutputs then falls
+// back to the output of whichever adapter actually drives the display.
+struct DxgiAdapterData {
+    IDXGIAdapter1* real;
+};
+struct DxgiDeviceData {
+    void* adapterWrapper;
+};
+void** g_dxgiDeviceVt;
+void** g_dxgiAdapterVt;
+const IID kIID_IDXGIDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+
+IDXGIFactory1* dxgi_factory() {
+    static IDXGIFactory1* f = [] {
+        typedef HRESULT(WINAPI * Fn)(REFIID, void**);
+        HMODULE m = LoadLibraryW(L"dxgi.dll");
+        auto create = m ? (Fn)GetProcAddress(m, "CreateDXGIFactory1") : nullptr;
+        IDXGIFactory1* out = nullptr;
+        if (!create || FAILED(create(__uuidof(IDXGIFactory1), (void**)&out))) lh::log("dxgi: CreateDXGIFactory1 failed");
+        return out;
+    }();
+    return f;
+}
+
+IDXGIAdapter1* adapter_for_luid(LUID luid) {
+    IDXGIFactory1* f = dxgi_factory();
+    if (!f) return nullptr;
+    IDXGIAdapter1* a = nullptr;
+    for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        if (d.AdapterLuid.LowPart == luid.LowPart && d.AdapterLuid.HighPart == luid.HighPart) {
+            lh::log("dxgi: device GPU is \"%ls\" (%llu MB dedicated video memory)", d.Description,
+                    (unsigned long long)(d.DedicatedVideoMemory >> 20));
+            return a;
+        }
+        a->Release();
+    }
+    return nullptr;
+}
+
+IDXGIAdapter1* adapter_of(void* w) { return data<DxgiAdapterData>(w)->real; }
+
+HRESULT WINAPI Adapter_SetPrivateData(void* s, REFGUID g, UINT n, const void* p) { return adapter_of(s)->SetPrivateData(g, n, p); }
+HRESULT WINAPI Adapter_SetPrivateDataInterface(void* s, REFGUID g, const IUnknown* u) { return adapter_of(s)->SetPrivateDataInterface(g, u); }
+HRESULT WINAPI Adapter_GetPrivateData(void* s, REFGUID g, UINT* n, void* p) { return adapter_of(s)->GetPrivateData(g, n, p); }
+HRESULT WINAPI Adapter_GetParent(void* s, REFIID riid, void** out) { return adapter_of(s)->GetParent(riid, out); }
+HRESULT WINAPI Adapter_GetDesc(void* s, DXGI_ADAPTER_DESC* d) { return adapter_of(s)->GetDesc(d); }
+HRESULT WINAPI Adapter_CheckInterfaceSupport(void* s, REFGUID g, LARGE_INTEGER* v) { return adapter_of(s)->CheckInterfaceSupport(g, v); }
+HRESULT WINAPI Adapter_GetDesc1(void* s, DXGI_ADAPTER_DESC1* d) { return adapter_of(s)->GetDesc1(d); }
+
+HRESULT WINAPI Adapter_EnumOutputs(void* s, UINT index, IDXGIOutput** out) {
+    if (!out) return E_POINTER;
+    HRESULT hr = adapter_of(s)->EnumOutputs(index, out);
+    if (SUCCEEDED(hr) || index != 0) return hr;
+    // No screen on the game's GPU (typical for laptops): use the first output of any adapter.
+    IDXGIFactory1* f = dxgi_factory();
+    IDXGIAdapter1* a = nullptr;
+    for (UINT i = 0; f && f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        HRESULT r = a->EnumOutputs(0, out);
+        DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        a->Release();
+        if (SUCCEEDED(r)) {
+            lh::log("dxgi: game GPU has no display output; using the screen attached to \"%ls\"", d.Description);
+            return r;
+        }
+    }
+    lh::log("dxgi: no display output found on any adapter");
+    return hr;
+}
+
+HRESULT WINAPI DxgiDevice_GetAdapter(void* s, void** out) {
+    if (!out) return E_POINTER;
+    *out = data<DxgiDeviceData>(s)->adapterWrapper;
+    return *out ? S_OK : DXGI_ERROR_NOT_FOUND;
+}
+HRESULT WINAPI DxgiDevice_GetParent(void* s, REFIID, void** out) { return DxgiDevice_GetAdapter(s, out); }
+
+HRESULT WINAPI Device_QueryInterface(void* self, REFIID riid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (memcmp(&riid, &kIID_IDXGIDevice, sizeof(IID)) == 0) {
+        static void* dxgiDevice = [](void* dev) -> void* {
+            ID3D12Device* real = data<DeviceData>(dev)->real;
+            IDXGIAdapter1* adapter = real ? adapter_for_luid(real->GetAdapterLuid()) : nullptr;
+            if (!adapter) return nullptr;
+            g_dxgiAdapterVt = lh::probe_vtable_copy();
+            g_dxgiAdapterVt[3] = (void*)&Adapter_SetPrivateData;
+            g_dxgiAdapterVt[4] = (void*)&Adapter_SetPrivateDataInterface;
+            g_dxgiAdapterVt[5] = (void*)&Adapter_GetPrivateData;
+            g_dxgiAdapterVt[6] = (void*)&Adapter_GetParent;
+            g_dxgiAdapterVt[7] = (void*)&Adapter_EnumOutputs;
+            g_dxgiAdapterVt[8] = (void*)&Adapter_GetDesc;
+            g_dxgiAdapterVt[9] = (void*)&Adapter_CheckInterfaceSupport;
+            g_dxgiAdapterVt[10] = (void*)&Adapter_GetDesc1;
+            void* aw = lh::make_probe_object("IDXGIAdapter (Xbox)", g_dxgiAdapterVt, sizeof(DxgiAdapterData));
+            if (!aw) return nullptr;
+            data<DxgiAdapterData>(aw)->real = adapter;
+            g_dxgiDeviceVt = lh::probe_vtable_copy();
+            g_dxgiDeviceVt[6] = (void*)&DxgiDevice_GetParent;
+            g_dxgiDeviceVt[7] = (void*)&DxgiDevice_GetAdapter;
+            void* dw = lh::make_probe_object("IDXGIDevice (Xbox)", g_dxgiDeviceVt, sizeof(DxgiDeviceData));
+            if (dw) data<DxgiDeviceData>(dw)->adapterWrapper = aw;
+            return dw;
+        }(self);
+        *out = dxgiDevice;
+        lh::log("device QueryInterface(IDXGIDevice) -> %s", dxgiDevice ? "Lockhart DXGI device" : "FAILED");
+        return dxgiDevice ? S_OK : E_NOINTERFACE;
+    }
+    auto g = (const uint8_t*)&riid;
+    lh::log("device QueryInterface({%08lX-%04X-%04X-%02X%02X-...}) -> E_NOINTERFACE", *(const unsigned long*)g,
+            *(const unsigned short*)(g + 4), *(const unsigned short*)(g + 6), g[8], g[9]);
+    return E_NOINTERFACE;
+}
+
+// ------------------------------------------------------------------ resources at game addresses
+// Xbox device #133 (game+0x1e8684c): CreatePlacedResourceX(address, desc, state, clear, riid, out)
+// creates a resource at an address in memory the game allocated with xmem - on Xbox the CPU and
+// GPU share memory, so the game decides where every buffer lives. The desc is the PC
+// D3D12_RESOURCE_DESC layout (seen: BUFFER, width = pool size, ROW_MAJOR, flags 0x20004, where
+// 0x4 is ALLOW_UNORDERED_ACCESS and 0x20000 is Xbox-only); the state 0xFFFFFFFF has no PC meaning.
+//
+// PC equivalent: every block of "physical pages" xmem hands out is a pagefile section, so the GPU
+// gets a heap over that same section (ID3D12Device3::OpenExistingHeapFromFileMapping) and the
+// resource is placed at the matching offset. GPU and game then share the bytes, as on Xbox.
+// Such heaps live in system memory (correct first; hot resources can move to VRAM later).
+// ---- formats: what PC D3D12 accepts where the console is lenient --------------------------
+// The console lets a view reinterpret a texture in any format of the same size (the debug layer
+// removed the device for an R9G9B9E5 view of an R32_UINT texture); PC only allows formats of the
+// texture's own family. And PC only lets shaders read a depth texture created typeless.
+// So, as VIctory does (resource.rs DEPTH_FORMATS, descriptor::host::fits):
+//   * depth textures shaders may read are created typeless,
+//   * a view in another family than its texture is made in the texture's format (logged once),
+//   * views of those typeless textures get the format they need (depth for DSVs, a readable
+//     colour format for SRVs), also when the game passes no description.
+UINT format_family(UINT f) {
+    struct R { UINT lo, hi, family; };
+    static const R kFam[] = {{1, 4, 1},    {5, 8, 5},    {9, 14, 9},   {15, 18, 15}, {19, 22, 19}, {23, 25, 23},
+                             {27, 32, 27}, {33, 38, 33}, {39, 43, 39}, {44, 47, 44}, {48, 52, 48}, {53, 59, 53},
+                             {60, 64, 60}, {70, 72, 70}, {73, 75, 73}, {76, 78, 76}, {79, 81, 79}, {82, 84, 82},
+                             {87, 87, 90}, {88, 88, 92}, {90, 91, 90}, {92, 93, 92}, {94, 96, 94}, {97, 99, 97}};
+    for (const R& r : kFam)
+        if (f >= r.lo && f <= r.hi) return r.family;
+    return f;
+}
+bool is_typeless(UINT f) {
+    static const UINT kTypeless[] = {1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 70, 73, 76, 79, 82, 90, 92, 94, 97};
+    for (UINT t : kTypeless)
+        if (f == t) return true;
+    return false;
+}
+// depth format -> (typeless family, readable SRV format)
+struct DepthFormat { UINT depth, typeless, readable; };
+const DepthFormat kDepth[] = {{20, 19, 21}, {40, 39, 41}, {45, 44, 46}, {55, 53, 56}};
+const DepthFormat* depth_by_depth(UINT f) {
+    for (const auto& d : kDepth)
+        if (d.depth == f) return &d;
+    return nullptr;
+}
+const DepthFormat* depth_by_typeless(UINT f) {
+    for (const auto& d : kDepth)
+        if (d.typeless == f) return &d;
+    return nullptr;
+}
+// Xbox-only DXGI formats (d3d12_x.h / dxgiformat_x.h extensions after the PC list) -> the
+// nearest PC format. Seen: 118 (D16_UNORM_S8_UINT) as a 1024x1024 depth target - PC calls the
+// number "unrecognized", the fallback failed and the game asserted (game+0x131a2ad).
+//   116 R10G10B10_7E3_A2_FLOAT, 117 R10G10B10_6E4_A2_FLOAT -> R16G16B16A16_FLOAT (HDR colour)
+//   118 D16_UNORM_S8_UINT -> D24_UNORM_S8_UINT, 119 R16_UNORM_X8_TYPELESS -> R24_UNORM_X8_TYPELESS,
+//   120 X16_TYPELESS_G8_UINT -> X24_TYPELESS_G8_UINT
+//   189 R10G10B10_SNORM_A2_UNORM -> R10G10B10A2_UNORM, 190 R4G4_UNORM -> R8G8_UNORM
+// The texel size can differ; such textures live in their own PC memory, not the console's.
+UINT pc_format(UINT f) {
+    switch (f) {
+        case 116: case 117: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case 118: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+        case 119: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case 120: return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+        case 189: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case 190: return DXGI_FORMAT_R8G8_UNORM;
+        default: return f;
+    }
+}
+void note_xbox_format(UINT f) {
+    static volatile LONG seen[256] = {};
+    if (f < 256 && pc_format(f) != f && InterlockedExchange(&seen[f], 1) == 0)
+        lh::log("  Xbox-only format %u -> PC format %u", f, pc_format(f));
+}
+// The description a texture is created with on PC (every creation path and size query).
+void host_texture_desc(D3D12_RESOURCE_DESC& d) {
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
+    note_xbox_format((UINT)d.Format);
+    d.Format = (DXGI_FORMAT)pc_format((UINT)d.Format);
+    // Xbox swizzle modes (0x100 | mode) and the 64 KB swizzles PC drivers rarely support.
+    if (d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (d.SampleDesc.Count == 0) d.SampleDesc.Count = 1, d.SampleDesc.Quality = 0;
+    // PC refuses more mips than the size allows (console descs sometimes over-ask).
+    UINT64 big = d.Width > d.Height ? d.Width : d.Height;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && d.DepthOrArraySize > big) big = d.DepthOrArraySize;
+    UINT maxMips = 1;
+    while (big > 1) big >>= 1, maxMips++;
+    if (d.MipLevels > maxMips) d.MipLevels = (decltype(d.MipLevels))maxMips;
+    // Usage flags the format cannot have on this GPU (render target / depth / UAV) are dropped:
+    // PC fails the whole resource; the console just never uses them that way.
+    if (ID3D12Device* dev = g_pcDevice) {
+        // Typeless formats report almost no support; ask about the typed member that would be used
+        // (the depth format for depth families). Other typeless formats are left alone.
+        UINT f = (UINT)d.Format;
+        if (is_typeless(f)) {
+            const DepthFormat* df = depth_by_typeless(f);
+            f = (df && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) ? df->depth : 0;
+        }
+        static uint32_t support[256][2];  // [format] = {Support1, Support1 known}
+        if (f && f < 256) {
+            if (!support[f][1]) {
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+                fs.Format = (DXGI_FORMAT)f;
+                support[f][0] = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) ? (uint32_t)fs.Support1 : ~0u;
+                support[f][1] = 1;
+            }
+            const uint32_t s1 = support[f][0];
+            UINT drop = 0;
+            if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && !(s1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) drop |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !(s1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)) drop |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !(s1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL)) drop |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            // A multisampled texture must keep render-target or depth usage on PC.
+            if (d.SampleDesc.Count > 1 &&
+                !((d.Flags & ~drop) & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+                drop &= ~(UINT)(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            if (drop) {
+                static volatile LONG n = 0;
+                if (InterlockedIncrement(&n) <= 20) lh::log("  texture format %u: dropping usage flags 0x%x this GPU does not support for it", f, drop);
+                d.Flags = (D3D12_RESOURCE_FLAGS)(d.Flags & ~drop);
+            }
+        }
+    }
+    if ((d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !(d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+        if (const DepthFormat* df = depth_by_depth((UINT)d.Format)) d.Format = (DXGI_FORMAT)df->typeless;
+    // record.h: render targets and UAV textures stay in COMMON and are promoted to any use
+    // (VIctory keeps host textures in COMMON and ignores the title's layouts). PC allows that
+    // only without depth and multisampling; those textures are moved by record.h instead.
+    if (recording_on() && (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
+        !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && d.SampleDesc.Count == 1)
+        d.Flags = (D3D12_RESOURCE_FLAGS)(d.Flags | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+}
+// The optimized clear value for a PC texture: only for render-target/depth textures, in the
+// format PC expects (Xbox-only formats mapped; a depth texture made typeless takes its depth
+// format). nullptr when there should be none.
+const D3D12_CLEAR_VALUE* host_clear(const D3D12_CLEAR_VALUE* clear, const D3D12_RESOURCE_DESC& pc, D3D12_CLEAR_VALUE* tmp) {
+    if (!clear || pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        !(pc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+        return nullptr;
+    *tmp = *clear;
+    tmp->Format = (DXGI_FORMAT)pc_format((UINT)clear->Format);
+    if (const DepthFormat* df = depth_by_typeless((UINT)pc.Format)) tmp->Format = (DXGI_FORMAT)df->depth;
+    else if (is_typeless((UINT)tmp->Format) || tmp->Format == DXGI_FORMAT_UNKNOWN) return nullptr;
+    return tmp;
+}
+void log_last_debug_messages(int count) {
+    ID3D12InfoQueue* q = nullptr;
+    if (!g_pcDevice || FAILED(g_pcDevice->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&q))) return;
+    UINT64 n = q->GetNumStoredMessages();
+    for (UINT64 i = n > (UINT64)count ? n - count : 0; i < n; i++) {
+        SIZE_T len = 0;
+        q->GetMessage(i, nullptr, &len);
+        std::vector<uint8_t> buf(len);
+        auto m = (D3D12_MESSAGE*)buf.data();
+        if (SUCCEEDED(q->GetMessage(i, m, &len))) lh::log("    d3d12 debug: %s", m->pDescription);
+    }
+    q->Release();
+}
+void note_format_fix(const char* kind, UINT view, UINT own, UINT used) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::vector<uint64_t>* seen = new std::vector<uint64_t>;
+    uint64_t key = ((uint64_t)view << 32) | (own << 8) | (uint64_t)(kind[0]);
+    AcquireSRWLockExclusive(&lock);
+    bool first = seen->size() < 256 && std::find(seen->begin(), seen->end(), key) == seen->end();
+    if (first) seen->push_back(key);
+    ReleaseSRWLockExclusive(&lock);
+    if (first) lh::log("  %s view format %u on a texture of format %u: PC needs %u (console reinterpretation)", kind, view, own, used);
+}
+// The format a view of `r` must use. kind: 'S' SRV, 'U' UAV, 'R' RTV, 'D' DSV.
+UINT host_view_format(ID3D12Resource* r, UINT view, char kind) {
+    note_xbox_format(view);
+    view = pc_format(view);
+    if (!r) return view;
+    D3D12_RESOURCE_DESC rd = r->GetDesc();
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return view;
+    const UINT own = (UINT)rd.Format;
+    if (const DepthFormat* df = depth_by_typeless(own)) {  // a depth texture we made typeless
+        UINT want = kind == 'D' ? df->depth : df->readable;
+        if (view == 0 || view == df->depth || format_family(view) != df->typeless) return want;
+        return view;  // e.g. R32_FLOAT for D32: fine
+    }
+    if (view == 0) return 0;
+    if (format_family(view) == format_family(own) && !(view == own && is_typeless(view) && kind != 'D')) return view;
+    UINT used = is_typeless(own) ? view : own;
+    if (used != view) note_format_fix(kind == 'S' ? "SRV" : kind == 'U' ? "UAV" : kind == 'R' ? "RTV" : "DSV", view, own, used);
+    return used;
+}
+
+struct ResourceData {
+    ID3D12Resource* real;
+    uint64_t xboxAddress;  // what the game believes is the resource's GPU address
+    D3D12_RESOURCE_DESC desc;
+    bool committed;        // PC-owned memory (Map goes to the real resource)
+    void* cpu;             // committed but not CPU-mappable on PC: the memory Map hands out
+    int mappable;          // committed: 0 not asked yet, 1 PC can Map it, 2 it cannot (objects start zeroed)
+};
+void** g_resourceVt;
+SRWLOCK g_heapLock = SRWLOCK_INIT;
+
+// Xbox GPU address -> PC GPU address, for every resource created at a game address. The game
+// puts its own (Xbox) addresses into views and commands; these get translated here.
+struct GpuRange { uint64_t size; uint64_t pcGpu; ID3D12Resource* res; };
+SRWLOCK g_gpuLock = SRWLOCK_INIT;
+std::map<uint64_t, GpuRange> g_gpuRanges;
+// The PC resource containing an Xbox address, and the offset into it.
+ID3D12Resource* resource_at(uint64_t xbox, uint64_t* offset) {
+    ID3D12Resource* r = nullptr;
+    AcquireSRWLockShared(&g_gpuLock);
+    auto it = g_gpuRanges.upper_bound(xbox);
+    if (it != g_gpuRanges.begin()) {
+        --it;
+        if (xbox - it->first < it->second.size) {
+            r = it->second.res;
+            *offset = xbox - it->first;
+        }
+    }
+    ReleaseSRWLockShared(&g_gpuLock);
+    return r;
+}
+uint64_t pc_gpu_address(uint64_t xbox) {
+    if (!xbox) return 0;
+    uint64_t r = 0;
+    AcquireSRWLockShared(&g_gpuLock);
+    auto it = g_gpuRanges.upper_bound(xbox);
+    if (it != g_gpuRanges.begin()) {
+        --it;
+        if (xbox - it->first < it->second.size && it->second.pcGpu) r = it->second.pcGpu + (xbox - it->first);
+    }
+    ReleaseSRWLockShared(&g_gpuLock);
+    if (!r) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 20) lh::log("d3d12: GPU address 0x%llx is not inside any known resource", xbox);
+    }
+    return r;
+}
+std::map<HANDLE, ID3D12Heap*> g_sectionHeaps;
+
+typedef BOOL(WINAPI* LookupFn)(const void*, HANDLE*, uint64_t*, uint64_t*, uint64_t*);
+LookupFn xmem_lookup() {
+    static LookupFn f = (LookupFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartLookup");
+    return f;
+}
+
+ID3D12Heap* heap_for_section(ID3D12Device* dev, HANDLE section) {
+    AcquireSRWLockExclusive(&g_heapLock);
+    ID3D12Heap* h = g_sectionHeaps[section];
+    if (!h) {
+        ID3D12Device3* dev3 = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device3), (void**)&dev3))) {
+            HRESULT hr = dev3->OpenExistingHeapFromFileMapping(section, __uuidof(ID3D12Heap), (void**)&h);
+            if (FAILED(hr)) lh::log("d3d12: OpenExistingHeapFromFileMapping failed 0x%08lX", (unsigned long)hr);
+            dev3->Release();
+        } else {
+            lh::log("d3d12: ID3D12Device3 not available (needs Windows 10 1709+ and a current driver)");
+        }
+        g_sectionHeaps[section] = h;
+    }
+    ReleaseSRWLockExclusive(&g_heapLock);
+    return h;
+}
+
+ResourceData* res_of(void* w) { return data<ResourceData>(w); }
+// On the console every resource lives in memory the CPU can see, so the game Maps default-heap
+// buffers and textures too. On PC, Map of a default-heap resource (or of a texture with the
+// usual unknown layout) is invalid - and it removed the device (the game then asserted on
+// 0x887A0005 at game+0xba37b8). Such resources get CPU memory of their own instead: the game
+// memory the Xbox runtime would have used (#127 accounts it) or a private block.
+// shortcut: what the game writes there does not reach the GPU copy yet (as with the other
+// resources that live in separate GPU memory).
+SRWLOCK g_mapLock = SRWLOCK_INIT;
+UINT subresource_count(const D3D12_RESOURCE_DESC& d);
+bool pc_can_map(ID3D12Resource* r) {
+    D3D12_HEAP_PROPERTIES hp{};
+    D3D12_HEAP_FLAGS hf{};
+    if (FAILED(r->GetHeapProperties(&hp, &hf))) return false;
+    D3D12_RESOURCE_DESC d = r->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR) return false;
+    if (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK) return true;
+    if (hp.Type == D3D12_HEAP_TYPE_CUSTOM) return hp.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+    return false;
+}
+HRESULT WINAPI Resource_Map(void* self, UINT sub, const D3D12_RANGE* range, void** out) {
+    ResourceData* d = res_of(self);
+    if (d->committed) {
+        if (!d->mappable) d->mappable = pc_can_map(d->real) ? 1 : 2;
+        if (d->mappable == 1) {
+            HRESULT hr = d->real->Map(sub, range, out);
+            if (FAILED(hr)) report_removed("Map");
+            return hr;
+        }
+        AcquireSRWLockExclusive(&g_mapLock);
+        if (!d->cpu) {
+            D3D12_RESOURCE_DESC rd = d->real->GetDesc();
+            UINT64 bytes = rd.Width;
+            if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && g_pcDevice)
+                g_pcDevice->GetCopyableFootprints(&rd, 0, subresource_count(rd), 0, nullptr, nullptr, nullptr, &bytes);
+            d->cpu = VirtualAlloc(nullptr, (SIZE_T)((bytes + 0xFFFF) & ~0xFFFFull), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            static volatile LONG n = 0;
+            if (InterlockedIncrement(&n) <= 10)
+                lh::log("Map of a resource PC cannot map (dim %d, %llu bytes) -> CPU memory %p", (int)rd.Dimension, bytes, d->cpu);
+        }
+        ReleaseSRWLockExclusive(&g_mapLock);
+        if (!d->cpu) return E_OUTOFMEMORY;
+        UINT64 at = 0;
+        D3D12_RESOURCE_DESC rd = d->real->GetDesc();
+        if (sub && rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && g_pcDevice) {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            g_pcDevice->GetCopyableFootprints(&rd, sub, 1, 0, &fp, nullptr, nullptr, nullptr);
+            at = fp.Offset;
+        }
+        if (out) *out = (uint8_t*)d->cpu + at;
+        return S_OK;
+    }
+    // The game's own view of the memory is the resource: hand back its address.
+    if (out) *out = (void*)res_of(self)->xboxAddress;
+    return S_OK;
+}
+void WINAPI Resource_Unmap(void* self, UINT sub, const D3D12_RANGE* range) {
+    if (res_of(self)->committed && res_of(self)->mappable == 1) res_of(self)->real->Unmap(sub, range);
+}
+D3D12_RESOURCE_DESC* WINAPI Resource_GetDesc(D3D12_RESOURCE_DESC* ret, void* self) {  // struct return, Xbox-style
+    order_sret(ret, self);
+    *ret = res_of(self)->desc;
+    return ret;
+}
+uint64_t WINAPI Resource_GetGPUVirtualAddress(void* self) { return res_of(self)->xboxAddress; }
+
+HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const D3D12_RESOURCE_DESC* desc, UINT state,
+                                            const D3D12_CLEAR_VALUE* clear, REFIID, void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    static volatile LONG logs = 0;
+    const bool verbose = InterlockedIncrement(&logs) <= 30;
+    if (verbose)
+        lh::log("device #133 CreatePlacedResourceX(at 0x%llx, dim %d, %llux%u, format %d, layout %d, flags 0x%x, state 0x%x)",
+                address, (int)desc->Dimension, desc->Width, desc->Height, (int)desc->Format, (int)desc->Layout,
+                (unsigned)desc->Flags, state);
+    HANDLE section = nullptr;
+    uint64_t offset = 0, sectionSize = 0, contiguous = 0;
+    D3D12_RESOURCE_DESC pc = *desc;
+    pc.Alignment = 0;
+    pc.Flags = (D3D12_RESOURCE_FLAGS)((pc.Flags & 0x7F) | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);  // = pc_resource_desc for buffers
+    host_texture_desc(pc);
+    // Cross-adapter (shared section) heaps only take row-major textures; a swizzled texture is
+    // sized as an ordinary one and, if it cannot be placed, gets separate memory below.
+    if (pc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, 1, &pc);
+    const char* why = nullptr;
+    if (!xmem_lookup() || !xmem_lookup()((void*)address, &section, &offset, &sectionSize, &contiguous))
+        why = "the address is not memory from xmem physical pages";
+    else if (info.SizeInBytes > contiguous)
+        why = "the memory behind it is not one contiguous run of one section";
+    else if (info.Alignment && (offset % info.Alignment))
+        why = "the section offset is not aligned as PC D3D12 requires";
+    ID3D12Resource* r = nullptr;
+    HRESULT hr = E_FAIL;
+    if (!why) {
+        ID3D12Heap* heap = heap_for_section(dev, section);
+        if (!heap) why = "no GPU heap could be opened over the section";
+        else {
+            D3D12_CLEAR_VALUE cv;
+            hr = dev->CreatePlacedResource(heap, offset, &pc, D3D12_RESOURCE_STATE_COMMON, host_clear(clear, pc, &cv),
+                                           __uuidof(ID3D12Resource), (void**)&r);
+            if (FAILED(hr)) {
+                lh::log("  PC CreatePlacedResource failed 0x%08lX (section offset 0x%llx)", (unsigned long)hr, offset);
+                why = "CreatePlacedResource failed";
+            } else if (verbose) {
+                lh::log("  -> placed in game memory (section offset 0x%llx, PC GPU address 0x%llx)", offset,
+                        r->GetGPUVirtualAddress());
+            }
+        }
+    }
+    if (why) {
+        // Fallback so start-up can continue: a separate GPU resource. The game's writes to its
+        // memory do NOT reach it yet - logged loudly so it can be fixed when it matters.
+        lh::log("  NOT SHARED (%s; needs %llu bytes, %llu contiguous) - using separate GPU memory", why,
+                info.SizeInBytes, contiguous);
+        typedef void(WINAPI * DescribeFn)(const void*, uint64_t);
+        if (auto describe = (DescribeFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartDescribe"))
+            describe((void*)address, desc->Width);
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC cd = pc;
+        cd.Flags = (D3D12_RESOURCE_FLAGS)(cd.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+        if (cd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) cd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        D3D12_CLEAR_VALUE cv;
+        hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_COMMON, host_clear(clear, cd, &cv),
+                                          __uuidof(ID3D12Resource), (void**)&r);
+        if (FAILED(hr)) {
+            lh::log("  fallback CreateCommittedResource failed 0x%08lX", (unsigned long)hr);
+            report_removed("CreatePlacedResourceX");
+            return hr;
+        }
+    }
+    void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
+    if (!obj) {
+        r->Release();
+        return E_OUTOFMEMORY;
+    }
+    ResourceData* d = data<ResourceData>(obj);
+    d->real = r;
+    d->xboxAddress = address;
+    d->desc = *desc;
+    AcquireSRWLockExclusive(&g_gpuLock);
+    // Textures have no PC GPU address (GetGPUVirtualAddress is 0 for them): their range is kept
+    // for resource_at, and pc_gpu_address gives 0 inside it.
+    g_gpuRanges[address] = GpuRange{desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc->Width : info.SizeInBytes,
+                                    desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? r->GetGPUVirtualAddress() : 0, r};
+    ReleaseSRWLockExclusive(&g_gpuLock);
+    *out = obj;
+    return S_OK;
+}
+
+// ------------------------------------------------------------------ descriptor heaps
+// device #14 CreateDescriptorHeap(desc, riid, &heap). From the caller (game+0x1cf3280) the Xbox
+// desc is the PC one plus two fields: {Type, NumDescriptors, Flags, NodeMask, address, size}.
+// With address != 0 the game hands over its own memory for the descriptors and asserts that
+// GetCPUDescriptorHandleForHeapStart returns that address. The game reads the heap starts with
+// slots 9/10 returning the handle in RAX (no hidden struct pointer, unlike PC headers' ABI) and
+// computes GPU handles as CPU handle + (gpuStart - cpuStart).
+//
+// PC: a real descriptor heap. When the game supplied an address it gets that address back as its
+// CPU handle space, and the heap is recorded so view creation can translate those handles.
+struct XboxHeapDesc {
+    UINT Type, NumDescriptors, Flags, NodeMask;
+    uint64_t address, size;
+};
+struct HeapData {
+    ID3D12DescriptorHeap* real;
+    uint64_t cpuStart;      // CPU handle space the game uses (its own memory, or the real start)
+    uint64_t realCpuStart;  // the real heap's CPU handle start
+    uint64_t gpuStart;      // real GPU handle start (0 if not shader visible)
+    D3D12_DESCRIPTOR_HEAP_DESC desc;
+    UINT increment;
+};
+void** g_heapVt;
+SRWLOCK g_heapTableLock = SRWLOCK_INIT;
+std::map<uint64_t, HeapData*> g_heapsByCpu;  // keyed by game-visible CPU start
+
+D3D12_CPU_DESCRIPTOR_HANDLE real_cpu_handle(uint64_t gameHandle) {  // game handle -> real heap handle
+    D3D12_CPU_DESCRIPTOR_HANDLE h{(SIZE_T)gameHandle};
+    AcquireSRWLockShared(&g_heapTableLock);
+    auto it = g_heapsByCpu.upper_bound(gameHandle);
+    if (it != g_heapsByCpu.begin()) {
+        HeapData* d = (--it)->second;
+        uint64_t span = (uint64_t)d->desc.NumDescriptors * d->increment;
+        if (gameHandle - d->cpuStart < span) h.ptr = (SIZE_T)(d->realCpuStart + (gameHandle - d->cpuStart));
+    }
+    ReleaseSRWLockShared(&g_heapTableLock);
+    return h;
+}
+
+HeapData* heap_of(void* w) { return data<HeapData>(w); }
+D3D12_DESCRIPTOR_HEAP_DESC* WINAPI Heap_GetDesc(D3D12_DESCRIPTOR_HEAP_DESC* ret, void* self) {
+    order_sret(ret, self);
+    *ret = heap_of(self)->desc;
+    return ret;
+}
+uint64_t WINAPI Heap_GetCPUDescriptorHandleForHeapStart(void* self) { return heap_of(self)->cpuStart; }
+uint64_t WINAPI Heap_GetGPUDescriptorHandleForHeapStart(void* self) { return heap_of(self)->gpuStart; }
+
+HRESULT WINAPI Device_CreateDescriptorHeap(void* self, const XboxHeapDesc* x, REFIID, void** out) {
+    if (!out || !x) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    D3D12_DESCRIPTOR_HEAP_DESC pc = {};
+    pc.Type = x->Type < 4 ? (D3D12_DESCRIPTOR_HEAP_TYPE)x->Type : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    pc.NumDescriptors = x->NumDescriptors;
+    // Only CBV/SRV/UAV and sampler heaps may be shader visible on PC.
+    pc.Flags = (pc.Type <= D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && (x->Flags & 1)) ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                                                                                : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    ID3D12DescriptorHeap* h = nullptr;
+    HRESULT hr = dev->CreateDescriptorHeap(&pc, __uuidof(ID3D12DescriptorHeap), (void**)&h);
+    if (FAILED(hr) && (pc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) {
+        // The game's main heap (game+0x5cabb00) spans its whole descriptor memory - millions of
+        // descriptors - but PC GPUs cap shader-visible heaps (D3D12 resource binding tier 3:
+        // 1,000,000 CBV/SRV/UAV; 2048 samplers). Use the largest heap the GPU accepts; handles
+        // past its end are reported when the game first uses one.
+        const UINT caps[] = {1000000, 500000, 262144, 2048};
+        for (UINT cap : caps) {
+            if (cap >= pc.NumDescriptors) continue;
+            pc.NumDescriptors = cap;
+            hr = dev->CreateDescriptorHeap(&pc, __uuidof(ID3D12DescriptorHeap), (void**)&h);
+            lh::log("device #14: %u descriptors refused by the GPU, retry with %u -> 0x%08lX", x->NumDescriptors, cap,
+                    (unsigned long)hr);
+            if (SUCCEEDED(hr)) break;
+        }
+    }
+    static volatile LONG logs = 0;
+    if (InterlockedIncrement(&logs) <= 40 || FAILED(hr))
+        lh::log("device #14 CreateDescriptorHeap(type %u, %u descriptors, flags 0x%x, node 0x%x, memory 0x%llx size 0x%llx) -> 0x%08lX",
+                x->Type, x->NumDescriptors, x->Flags, x->NodeMask, x->address, x->size, (unsigned long)hr);
+    if (FAILED(hr)) return hr;
+    void* obj = lh::make_probe_object("ID3D12DescriptorHeap (Xbox)", g_heapVt, sizeof(HeapData));
+    if (!obj) {
+        h->Release();
+        return E_OUTOFMEMORY;
+    }
+    HeapData* d = heap_of(obj);
+    d->real = h;
+    d->desc = pc;
+    d->increment = dev->GetDescriptorHandleIncrementSize(pc.Type);
+    d->realCpuStart = h->GetCPUDescriptorHandleForHeapStart().ptr;
+    d->gpuStart = (pc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) ? h->GetGPUDescriptorHandleForHeapStart().ptr : 0;
+    // Some call sites pass the plain 16-byte PC desc; then the "address/size" fields are whatever
+    // follows on the stack. Trust the address only when the size matches the descriptor count.
+    const bool gameMemory = x->address && x->size == (uint64_t)x->NumDescriptors * d->increment;
+    d->cpuStart = gameMemory ? x->address : d->realCpuStart;
+    AcquireSRWLockExclusive(&g_heapTableLock);
+    g_heapsByCpu[d->cpuStart] = d;
+    ReleaseSRWLockExclusive(&g_heapTableLock);
+    *out = obj;
+    return S_OK;
+}
+
+// ------------------------------------------------------------------ views and descriptor copies
+// Device slots 16-24 keep the PC order and signatures (descriptor handles by value, 8 bytes).
+// The game creates views straight into its own descriptor memory (e.g. game+0x164ee0, which
+// then flushes the cache lines with clwb), so destination handles are translated into the real
+// heap that stands for that memory; resources are unwrapped; Xbox GPU addresses translated.
+D3D12_DESCRIPTOR_HEAP_TYPE pc_heap_type(UINT t) {
+    return t < 4 ? (D3D12_DESCRIPTOR_HEAP_TYPE)t : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+}
+bool dest_ok(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real, const char* what) {
+    real = real_cpu_handle(game);
+    if (real.ptr == game) {
+        // Either a heap Lockhart created without game memory (identity) or a handle outside every
+        // heap (e.g. past the GPU's heap-size cap). Accept identity only when some heap starts there.
+        AcquireSRWLockShared(&g_heapTableLock);
+        bool known = false;
+        auto it = g_heapsByCpu.upper_bound(game);
+        if (it != g_heapsByCpu.begin()) {
+            HeapData* d = (--it)->second;
+            known = game - d->cpuStart < (uint64_t)d->desc.NumDescriptors * d->increment;
+        }
+        ReleaseSRWLockShared(&g_heapTableLock);
+        if (!known) {
+            static volatile LONG n = 0;
+            if (InterlockedIncrement(&n) <= 20)
+                lh::log("d3d12: %s into descriptor 0x%llx, which is outside every descriptor heap - skipped", what, game);
+            return false;
+        }
+    }
+    return true;
+}
+// The PC resource behind a wrapped one; nullptr for anything that is not one of our objects
+// (the game passes stack garbage as a UAV's counter resource).
+ID3D12Resource* res_real(void* w) {
+    if (!w) return nullptr;
+    if (!lh::is_probe(w)) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8) lh::log("  (resource argument %p is not a Lockhart object - treated as none)", w);
+        return nullptr;
+    }
+    return res_of(w)->real;
+}
+#include "present.h"
+// Right after a call that may have removed the device: if it did, say which call and with what,
+// then the full removal report. (Removals so far came from invalid Create*View calls, which
+// cannot return an error; the game only noticed at its next Map, with no trace of the cause.)
+void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r) {
+    ID3D12Device* dev = g_pcDevice;
+    if (!dev || dev->GetDeviceRemovedReason() == S_OK) return;
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return;
+    char hex[260] = "";
+    const uint8_t* b = (const uint8_t*)desc;
+    for (size_t i = 0, o = 0; b && i < descSize && o + 3 < sizeof(hex); i++) o += snprintf(hex + o, sizeof(hex) - o, "%02x", b[i]);
+    if (r) {
+        D3D12_RESOURCE_DESC rd = r->GetDesc();
+        lh::log("d3d12: the device was removed by %s (view desc %s) on a resource dim %d, %llux%ux%u, format %d, %u mips, flags 0x%x",
+                what, b ? hex : "(none)", (int)rd.Dimension, rd.Width, rd.Height, (unsigned)rd.DepthOrArraySize, (int)rd.Format,
+                (unsigned)rd.MipLevels, (unsigned)rd.Flags);
+    } else {
+        lh::log("d3d12: the device was removed by %s (desc %s, no resource)", what, b ? hex : "(none)");
+    }
+    report_removed(what);
+}
+void log_view(const char* what, void* res, const void* desc, size_t descSize, uint64_t dest) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) > 40) return;
+    char hex[200] = "";
+    const uint8_t* b = (const uint8_t*)desc;
+    for (size_t i = 0, o = 0; b && i < descSize && o + 3 < sizeof(hex); i++) o += snprintf(hex + o, sizeof(hex) - o, "%02x", b[i]);
+    lh::log("device %s(resource %p, dest 0x%llx) desc %s", what, res, dest, b ? hex : "(null)");
+}
+
+void WINAPI Device_CreateConstantBufferView(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, uint64_t dest) {
+    log_view("#17 CreateConstantBufferView", nullptr, desc, sizeof(*desc), dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "CBV")) return;
+    D3D12_CONSTANT_BUFFER_VIEW_DESC pc{};
+    if (desc) {
+        pc = *desc;
+        pc.BufferLocation = pc_gpu_address(desc->BufferLocation);
+        if (!pc.BufferLocation) pc.SizeInBytes = 0;
+    }
+    data<DeviceData>(self)->real->CreateConstantBufferView(desc ? &pc : nullptr, h);
+    check_removed_after("#17 CreateConstantBufferView", desc ? &pc : nullptr, sizeof(pc), nullptr);
+}
+// An SRV/UAV description the PC runtime would reject for this resource. D3D12 cannot return an
+// error from Create*View, so an incompatible view dimension makes it REMOVE THE DEVICE
+// (DXGI_ERROR_INVALID_CALL; seen after ~3 minutes in, as streaming started: "The ViewDimension
+// in the View Desc is incompatible with the type of the Resource"). Such views become null
+// descriptors of the same kind instead, which read as zero.
+bool view_dimension_fits(const D3D12_RESOURCE_DESC& rd, UINT viewDim, bool uav) {
+    const bool ms = rd.SampleDesc.Count > 1;
+    switch (rd.Dimension) {
+        case D3D12_RESOURCE_DIMENSION_BUFFER: return viewDim == 1;  // BUFFER is 1 for SRV and UAV
+        case D3D12_RESOURCE_DIMENSION_TEXTURE1D: return viewDim == 2 || viewDim == 3;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+            if (uav) return viewDim == 4 || viewDim == 5 || ((viewDim == 6 || viewDim == 7) && ms);  // 2D, 2D array, 2DMS(+array)
+            if (viewDim == 6 || viewDim == 7) return ms;                     // 2DMS, 2DMS array
+            if (viewDim == 4 || viewDim == 5) return !ms;                    // 2D, 2D array
+            if (viewDim == 9) return !ms && rd.DepthOrArraySize >= 6;        // cube
+            if (viewDim == 10) return !ms && rd.DepthOrArraySize >= 6;       // cube array
+            return false;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE3D: return uav ? viewDim == 8 : viewDim == 8;
+        default: return false;
+    }
+}
+// Usage flags and mip / array ranges: the other ways a view gets the device removed (seen next:
+// "A UnorderedAccessView cannot be created of a Resource that did not specify
+// D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS" - e.g. formats whose UAV use this GPU lacks).
+UINT mip_count(const D3D12_RESOURCE_DESC& rd) {
+    if (rd.MipLevels) return rd.MipLevels;
+    UINT64 m = rd.Width > rd.Height ? rd.Width : rd.Height;
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && rd.DepthOrArraySize > m) m = rd.DepthOrArraySize;
+    UINT n = 0;
+    while (m) { n++; m >>= 1; }
+    return n ? n : 1;
+}
+const char* srv_problem(const D3D12_RESOURCE_DESC& rd, const D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    if (rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) return "resource denies shader reads";
+    const UINT mips = mip_count(rd), slices = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : rd.DepthOrArraySize;
+    switch (v.ViewDimension) {
+        case D3D12_SRV_DIMENSION_TEXTURE1D: return v.Texture1D.MostDetailedMip >= mips ? "mip out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE2D: return v.Texture2D.MostDetailedMip >= mips ? "mip out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE3D: return v.Texture3D.MostDetailedMip >= mips ? "mip out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE: return v.TextureCube.MostDetailedMip >= mips ? "mip out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+            return v.Texture1DArray.MostDetailedMip >= mips ? "mip out of range"
+                 : (uint64_t)v.Texture1DArray.FirstArraySlice + (v.Texture1DArray.ArraySize ? v.Texture1DArray.ArraySize : 1) > slices ? "slices out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+            return v.Texture2DArray.MostDetailedMip >= mips ? "mip out of range"
+                 : (uint64_t)v.Texture2DArray.FirstArraySlice + (v.Texture2DArray.ArraySize ? v.Texture2DArray.ArraySize : 1) > slices ? "slices out of range" : nullptr;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+            return v.TextureCubeArray.MostDetailedMip >= mips ? "mip out of range"
+                 : (uint64_t)v.TextureCubeArray.First2DArrayFace + 6ull * (v.TextureCubeArray.NumCubes ? v.TextureCubeArray.NumCubes : 1) > slices ? "slices out of range" : nullptr;
+        default: return nullptr;
+    }
+}
+const char* uav_problem(const D3D12_RESOURCE_DESC& rd, const D3D12_UNORDERED_ACCESS_VIEW_DESC& v) {
+    if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return "resource lacks ALLOW_UNORDERED_ACCESS";
+    const UINT mips = mip_count(rd), slices = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : rd.DepthOrArraySize;
+    switch (v.ViewDimension) {
+        case D3D12_UAV_DIMENSION_TEXTURE1D: return v.Texture1D.MipSlice >= mips ? "mip out of range" : nullptr;
+        case D3D12_UAV_DIMENSION_TEXTURE2D: return v.Texture2D.MipSlice >= mips ? "mip out of range" : nullptr;
+        case D3D12_UAV_DIMENSION_TEXTURE3D: return v.Texture3D.MipSlice >= mips ? "mip out of range" : nullptr;
+        case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            return v.Texture1DArray.MipSlice >= mips ? "mip out of range"
+                 : (uint64_t)v.Texture1DArray.FirstArraySlice + (v.Texture1DArray.ArraySize ? v.Texture1DArray.ArraySize : 1) > slices ? "slices out of range" : nullptr;
+        case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+            return v.Texture2DArray.MipSlice >= mips ? "mip out of range"
+                 : (uint64_t)v.Texture2DArray.FirstArraySlice + (v.Texture2DArray.ArraySize ? v.Texture2DArray.ArraySize : 1) > slices ? "slices out of range" : nullptr;
+        default: return nullptr;
+    }
+}
+void note_view_problem(const char* what, const char* problem, const D3D12_RESOURCE_DESC& rd) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 30)
+        lh::log("  %s: %s (resource %llux%ux%u, format %d, %u mips, flags 0x%x) - null view instead", what, problem, rd.Width,
+                rd.Height, (unsigned)rd.DepthOrArraySize, (int)rd.Format, (unsigned)rd.MipLevels, (unsigned)rd.Flags);
+}
+
+template <class Desc>
+void note_bad_view(const char* what, const D3D12_RESOURCE_DESC& rd, const Desc& v) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 20)
+        lh::log("  %s: view dimension %d does not fit a resource of dimension %d (%llux%ux%u, %u samples) - null view instead",
+                what, (int)v.ViewDimension, (int)rd.Dimension, rd.Width, rd.Height, (unsigned)rd.DepthOrArraySize,
+                rd.SampleDesc.Count);
+}
+// Stencil reads of a depth-stencil texture: on PC the stencil is plane 1, and an SRV with a
+// stencil format (X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT) must say PlaneSlice 1 - with
+// plane 0 the runtime rejects it, which removes the device. The console's own stencil format
+// (X16_TYPELESS_G8_UINT, mapped to X24...) carries no plane, so it is set here. Depth formats
+// (R24_UNORM_X8_TYPELESS, R32_FLOAT_X8X24_TYPELESS) are plane 0.
+void fix_srv_plane(D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    const bool stencil = v.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || v.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    const bool depth = v.Format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || v.Format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    if (!stencil && !depth) return;
+    const UINT plane = stencil ? 1 : 0;
+    if (v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) v.Texture2D.PlaneSlice = plane;
+    else if (v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) v.Texture2DArray.PlaneSlice = plane;
+}
+// A null descriptor of the view's own kind. Its format must itself be valid for that kind of
+// view, whatever the game asked for: the game's format can be one the PC refuses for the view
+// (seen: a UAV in R32_FLOAT_X8X24_TYPELESS on a depth texture - made null because depth
+// textures have no UAV usage, but the null view kept the format, and THAT removed the device:
+// "The format (R32_FLOAT_X8X24_TYPELESS) cannot be used with a Typed Unordered Access View").
+// Null SRVs use R8G8B8A8_UNORM (buffers R32_UINT), null UAVs R32_UINT: both valid for every
+// view dimension, and a null descriptor reads as zero in any format.
+void null_srv(ID3D12Device* dev, D3D12_SHADER_RESOURCE_VIEW_DESC v, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC n{};
+    n.ViewDimension = v.ViewDimension;
+    if (n.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE || n.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN)
+        n.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    n.Format = n.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    n.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    // Ranges: whole-resource defaults (a null view has no resource to exceed).
+    switch (n.ViewDimension) {
+        case D3D12_SRV_DIMENSION_TEXTURE1D: n.Texture1D.MipLevels = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: n.Texture1DArray.MipLevels = 1; n.Texture1DArray.ArraySize = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE2D: n.Texture2D.MipLevels = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: n.Texture2DArray.MipLevels = 1; n.Texture2DArray.ArraySize = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: n.Texture2DMSArray.ArraySize = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURE3D: n.Texture3D.MipLevels = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE: n.TextureCube.MipLevels = 1; break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: n.TextureCubeArray.MipLevels = 1; n.TextureCubeArray.NumCubes = 1; break;
+        default: break;
+    }
+    dev->CreateShaderResourceView(nullptr, &n, h);
+    check_removed_after("null SRV", &n, sizeof(n), nullptr);
+}
+void null_uav(ID3D12Device* dev, D3D12_UNORDERED_ACCESS_VIEW_DESC v, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC n{};
+    n.ViewDimension = v.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN ? D3D12_UAV_DIMENSION_TEXTURE2D : v.ViewDimension;
+    // Multisampled UAVs need optional GPU support; a null plain 2D one reads the same (zero).
+    if (n.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DMS) n.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    if (n.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY) n.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    n.Format = DXGI_FORMAT_R32_UINT;
+    switch (n.ViewDimension) {
+        case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: n.Texture1DArray.ArraySize = 1; break;
+        case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: n.Texture2DArray.ArraySize = 1; break;
+        case D3D12_UAV_DIMENSION_TEXTURE3D: n.Texture3D.WSize = 1; break;
+        default: break;
+    }
+    dev->CreateUnorderedAccessView(nullptr, nullptr, &n, h);
+    check_removed_after("null UAV", &n, sizeof(n), nullptr);
+}
+
+void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, uint64_t dest) {
+    log_view("#18 CreateShaderResourceView", res, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "SRV")) return;
+    if (!res && !desc) return;  // nothing to describe; PC would reject it
+    D3D12_SHADER_RESOURCE_VIEW_DESC pc;
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* use = desc;
+    if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        pc = *desc;
+        pc.RaytracingAccelerationStructure.Location = pc_gpu_address(desc->RaytracingAccelerationStructure.Location);
+        use = &pc;
+    } else if (ID3D12Resource* r = res_real(res)) {
+        D3D12_RESOURCE_DESC rd = r->GetDesc();
+        if (!desc && depth_by_typeless((UINT)rd.Format)) {  // typeless depth: PC needs a description
+            pc = {};
+            pc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            const bool ms = rd.SampleDesc.Count > 1, arr = rd.DepthOrArraySize > 1;
+            if (ms && arr) { pc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY; pc.Texture2DMSArray.ArraySize = rd.DepthOrArraySize; }
+            else if (ms) pc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            else if (arr) { pc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY; pc.Texture2DArray.MipLevels = (UINT)-1; pc.Texture2DArray.ArraySize = rd.DepthOrArraySize; }
+            else { pc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; pc.Texture2D.MipLevels = (UINT)-1; }
+            pc.Format = (DXGI_FORMAT)host_view_format(r, 0, 'S');
+            use = &pc;
+        } else if (desc) {
+            UINT f = host_view_format(r, (UINT)desc->Format, 'S');
+            if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+        }
+    }
+    ID3D12Resource* rr = res_real(res);
+    if (use && use->ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        if (use != &pc) { pc = *use; use = &pc; }
+        fix_srv_plane(pc);
+    }
+    if (rr && use && use->ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!view_dimension_fits(rd, (UINT)use->ViewDimension, false)) {
+            note_bad_view("#18 SRV", rd, *use);
+            null_srv(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+        if (const char* why = srv_problem(rd, *use)) {
+            note_view_problem("#18 SRV", why, rd);
+            null_srv(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    }
+    data<DeviceData>(self)->real->CreateShaderResourceView(rr, use, h);
+    check_removed_after("#18 CreateShaderResourceView", use, use ? sizeof(*use) : 0, rr);
+}
+void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                             uint64_t dest) {
+    log_view("#19 CreateUnorderedAccessView", res, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "UAV")) return;
+    if (!res && !desc) return;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC pc;
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* use = desc;
+    if (desc && res) {
+        UINT f = host_view_format(res_real(res), (UINT)desc->Format, 'U');
+        if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+    }
+    ID3D12Resource* rr = res_real(res);
+    if (rr && use) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!view_dimension_fits(rd, (UINT)use->ViewDimension, true)) {
+            note_bad_view("#19 UAV", rd, *use);
+            null_uav(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+        if (const char* why = uav_problem(rd, *use)) {
+            note_view_problem("#19 UAV", why, rd);
+            null_uav(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    } else if (rr && !use) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+            note_view_problem("#19 UAV", "resource lacks ALLOW_UNORDERED_ACCESS", rd);
+            return;  // no description to make a typed null from; leave the descriptor as it was
+        }
+    }
+    data<DeviceData>(self)->real->CreateUnorderedAccessView(rr, res_real(counter), use, h);
+    check_removed_after("#19 CreateUnorderedAccessView", use, use ? sizeof(*use) : 0, rr);
+}
+void WINAPI Device_CreateRenderTargetView(void* self, void* res, const D3D12_RENDER_TARGET_VIEW_DESC* desc, uint64_t dest) {
+    log_view("#20 CreateRenderTargetView", res, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "RTV")) return;
+    if (!res && !desc) return;
+    D3D12_RENDER_TARGET_VIEW_DESC pc;
+    const D3D12_RENDER_TARGET_VIEW_DESC* use = desc;
+    if (desc && res) {
+        UINT f = host_view_format(res_real(res), (UINT)desc->Format, 'R');
+        if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+    }
+    if (ID3D12Resource* rr = res_real(res)) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+            note_view_problem("#20 RTV", "resource lacks ALLOW_RENDER_TARGET - descriptor left as it was", rd);
+            return;
+        }
+    }
+    data<DeviceData>(self)->real->CreateRenderTargetView(res_real(res), use, h);
+    note_view_resource(h, res_real(res));
+    check_removed_after("#20 CreateRenderTargetView", use, use ? sizeof(*use) : 0, res_real(res));
+}
+void WINAPI Device_CreateDepthStencilView(void* self, void* res, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, uint64_t dest) {
+    log_view("#21 CreateDepthStencilView", res, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "DSV")) return;
+    if (!res && !desc) return;
+    D3D12_DEPTH_STENCIL_VIEW_DESC pc;
+    const D3D12_DEPTH_STENCIL_VIEW_DESC* use = desc;
+    if (ID3D12Resource* r = res_real(res)) {
+        D3D12_RESOURCE_DESC rd = r->GetDesc();
+        if (!desc && depth_by_typeless((UINT)rd.Format)) {  // typeless depth: PC needs a description
+            pc = {};
+            const bool ms = rd.SampleDesc.Count > 1, arr = rd.DepthOrArraySize > 1;
+            if (ms && arr) { pc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY; pc.Texture2DMSArray.ArraySize = rd.DepthOrArraySize; }
+            else if (ms) pc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+            else if (arr) { pc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY; pc.Texture2DArray.ArraySize = rd.DepthOrArraySize; }
+            else pc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            pc.Format = (DXGI_FORMAT)host_view_format(r, 0, 'D');
+            use = &pc;
+        } else if (desc) {
+            UINT f = host_view_format(r, (UINT)desc->Format, 'D');
+            if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
+        }
+    }
+    if (ID3D12Resource* rr = res_real(res)) {
+        D3D12_RESOURCE_DESC rd = rr->GetDesc();
+        if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+            note_view_problem("#21 DSV", "resource lacks ALLOW_DEPTH_STENCIL - descriptor left as it was", rd);
+            return;
+        }
+    }
+    data<DeviceData>(self)->real->CreateDepthStencilView(res_real(res), use, h);
+    note_view_resource(h, res_real(res));
+    check_removed_after("#21 CreateDepthStencilView", use, use ? sizeof(*use) : 0, res_real(res));
+}
+void WINAPI Device_CreateSampler(void* self, const D3D12_SAMPLER_DESC* desc, uint64_t dest) {
+    log_view("#22 CreateSampler", nullptr, desc, desc ? sizeof(*desc) : 0, dest);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!dest_ok(dest, h, "sampler") || !desc) return;
+    data<DeviceData>(self)->real->CreateSampler(desc, h);
+    check_removed_after("#22 CreateSampler", desc, sizeof(*desc), nullptr);
+}
+void WINAPI Device_CopyDescriptorsSimple(void* self, UINT count, uint64_t dest, uint64_t src, UINT type) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 20)
+        lh::log("device #24 CopyDescriptorsSimple(%u, dest 0x%llx, src 0x%llx, type %u)", count, dest, src, type);
+    D3D12_CPU_DESCRIPTOR_HANDLE d, s;
+    if (!dest_ok(dest, d, "copy") || !dest_ok(src, s, "copy (source)")) return;
+    data<DeviceData>(self)->real->CopyDescriptorsSimple(count, d, s, pc_heap_type(type));
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+        const UINT inc = data<DeviceData>(self)->real->GetDescriptorHandleIncrementSize(pc_heap_type(type));
+        for (UINT i = 0; i < count; i++) copy_view_resource({d.ptr + (SIZE_T)i * inc}, {s.ptr + (SIZE_T)i * inc});
+    }
+    check_removed_after("#24 CopyDescriptorsSimple", nullptr, 0, nullptr);
+}
+void WINAPI Device_CopyDescriptors(void* self, UINT nd, const uint64_t* dStarts, const UINT* dSizes, UINT ns,
+                                   const uint64_t* sStarts, const UINT* sSizes, UINT type) {
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 20) lh::log("device #23 CopyDescriptors(%u ranges -> %u ranges, type %u)", ns, nd, type);
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> d(nd), s(ns);
+    for (UINT i = 0; i < nd; i++)
+        if (!dest_ok(dStarts[i], d[i], "copy")) return;
+    for (UINT i = 0; i < ns; i++)
+        if (!dest_ok(sStarts[i], s[i], "copy (source)")) return;
+    data<DeviceData>(self)->real->CopyDescriptors(nd, d.data(), dSizes, ns, s.data(), sSizes, pc_heap_type(type));
+    if ((type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) && dSizes && sSizes) {
+        // The descriptors in order, as PC copies them: source ranges run into destination ranges.
+        const UINT inc = data<DeviceData>(self)->real->GetDescriptorHandleIncrementSize(pc_heap_type(type));
+        UINT di = 0, dk = 0;
+        for (UINT si = 0; si < ns && di < nd; si++)
+            for (UINT sk = 0; sk < sSizes[si] && di < nd; sk++) {
+                copy_view_resource({d[di].ptr + (SIZE_T)dk * inc}, {s[si].ptr + (SIZE_T)sk * inc});
+                if (++dk >= dSizes[di]) di++, dk = 0;
+            }
+    }
+    check_removed_after("#23 CopyDescriptors", nullptr, 0, nullptr);
+}
+
+// device #70 (Xbox): create a shader resource view of memory given by GPU address rather than
+// by resource object. From game+0x5bdb950: arg1 is a D3D12_RESOURCE_DESC describing the memory
+// (a buffer of the right size), arg2 the usual SRV desc followed by the address at +0x28, arg3
+// the destination descriptor (then flushed with clwb by game+0x4ecc830).
+// PC: find the resource that holds that address and view it there; for buffers the address's
+// offset into the resource becomes extra FirstElement.
+struct XboxSrvDescWithAddress {
+    D3D12_SHADER_RESOURCE_VIEW_DESC view;
+    uint64_t address;
+};
+void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RESOURCE_DESC* rd,
+                                                      const XboxSrvDescWithAddress* x, uint64_t dest) {
+    static volatile LONG n = 0;
+    const bool verbose = InterlockedIncrement(&n) <= 30;
+    if (verbose && x && rd)
+        lh::log("device #70 SRV at address 0x%llx (memory: dim %d, %llu bytes; view: format %d, dimension %d)", x->address,
+                (int)rd->Dimension, rd->Width, (int)x->view.Format, (int)x->view.ViewDimension);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!x || !dest_ok(dest, h, "SRV (#70)")) return;
+    uint64_t offset = 0;
+    ID3D12Resource* r = resource_at(x->address, &offset);
+    if (!r) {
+        if (verbose) lh::log("  address 0x%llx is not inside any known resource - view left empty", x->address);
+        return;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC v = x->view;
+    if (offset) {
+        if (v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+            if (verbose) lh::log("  texture view at offset 0x%llx inside a resource - not supported yet", offset);
+            return;
+        }
+        UINT stride = v.Buffer.StructureByteStride ? v.Buffer.StructureByteStride
+                    : (v.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : 0;
+        if (!stride) {
+            // Typed buffer: element size from the format (common 4/8/16-byte formats).
+            switch (v.Format) {
+                case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: stride = 16; break;
+                case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                case DXGI_FORMAT_R16G16B16A16_UINT: stride = 8; break;
+                case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_FLOAT: stride = 2; break;
+                case DXGI_FORMAT_R8_UINT: stride = 1; break;
+                default: stride = 4;
+            }
+        }
+        if (offset % stride) {
+            if (verbose) lh::log("  offset 0x%llx is not a multiple of the element size %u - view left empty", offset, stride);
+            return;
+        }
+        v.Buffer.FirstElement += offset / stride;
+    }
+    v.Format = (DXGI_FORMAT)host_view_format(r, (UINT)v.Format, 'S');  // same PC format rules as #18
+    fix_srv_plane(v);
+    {
+        D3D12_RESOURCE_DESC have = r->GetDesc();
+        if (!view_dimension_fits(have, (UINT)v.ViewDimension, false)) {
+            note_bad_view("#70 SRV", have, v);
+            null_srv(data<DeviceData>(self)->real, x->view, h);
+            return;
+        }
+        if (const char* why = srv_problem(have, v)) {
+            note_view_problem("#70 SRV", why, have);
+            null_srv(data<DeviceData>(self)->real, x->view, h);
+            return;
+        }
+    }
+    data<DeviceData>(self)->real->CreateShaderResourceView(r, &v, h);
+    check_removed_after("#70 CreateShaderResourceView (at address)", &v, sizeof(v), r);
+}
+
+// device #25 GetResourceAllocationInfo(visibleMask, count, descs) -> struct (Xbox ABI: the
+// result pointer comes first, then the device). The game sizes and aligns its own memory with
+// this before placing resources there (#133), so the answer must be the PC one - computed the
+// same way #133 will create the resource (Xbox-only flag bits dropped; buffers cross-adapter).
+UINT subresource_count(const D3D12_RESOURCE_DESC& d) {
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 1;
+    UINT mips = d.MipLevels ? d.MipLevels : 1;
+    UINT arr = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (d.DepthOrArraySize ? d.DepthOrArraySize : 1);
+    return mips * arr;
+}
+D3D12_RESOURCE_DESC pc_resource_desc(const D3D12_RESOURCE_DESC& x) {
+    D3D12_RESOURCE_DESC pc = x;
+    pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & 0x7F);
+    // Xbox textures carry a swizzle mode in Layout (0x100 | mode, see XGSuggestSwizzleMode);
+    // PC lets the driver choose its own layout.
+    host_texture_desc(pc);
+    if (pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    return pc;
+}
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO* ret, void* self,
+                                                                       UINT, UINT n, const D3D12_RESOURCE_DESC* descs) {
+    order_sret(ret, self);
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    std::vector<D3D12_RESOURCE_DESC> pc(n);
+    for (UINT i = 0; i < n; i++) pc[i] = pc_resource_desc(descs[i]);
+    D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, n, pc.data());
+    if (info.SizeInBytes == UINT64_MAX) {  // e.g. an Xbox alignment PC can't honour: let PC choose
+        for (auto& d : pc) d.Alignment = 0;
+        info = dev->GetResourceAllocationInfo(0, n, pc.data());
+    }
+    if (info.SizeInBytes == UINT64_MAX) {
+        // PC rejects this description. The game asserts on a size >= 4 GB (game+0x344196), so
+        // log what was refused and why, and answer with a generous estimate instead.
+        static volatile LONG bad = 0;
+        if (InterlockedIncrement(&bad) <= 20) {
+            for (UINT i = 0; i < n && i < 4; i++)
+                lh::log("device #25: PC refuses desc %u: dim %d, %llux%ux%u, mips %u, format %d, samples %u, layout %d, flags 0x%x (PC flags 0x%x), align 0x%llx",
+                        i, (int)descs[i].Dimension, descs[i].Width, descs[i].Height, (unsigned)descs[i].DepthOrArraySize,
+                        (unsigned)descs[i].MipLevels, (int)descs[i].Format, descs[i].SampleDesc.Count, (int)descs[i].Layout,
+                        (unsigned)descs[i].Flags, (unsigned)pc[i].Flags, descs[i].Alignment);
+            log_last_debug_messages(3);
+        }
+        UINT64 total = 0;
+        for (UINT i = 0; i < n; i++) {
+            const D3D12_RESOURCE_DESC& d = pc[i];
+            UINT64 bytes = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                               ? d.Width
+                               : d.Width * (UINT64)(d.Height ? d.Height : 1) * (d.DepthOrArraySize ? d.DepthOrArraySize : 1) * 16 *
+                                     (d.SampleDesc.Count ? d.SampleDesc.Count : 1) * 4 / 3;  // 16 B/pixel, full mip chain
+            total += (bytes + 65535) / 65536 * 65536;
+        }
+        info.SizeInBytes = total ? total : 65536;
+        info.Alignment = 65536;
+    }
+    // Textures: the game fills its texture memory through XG's CopyIntoSubresource, which Lockhart
+    // lays out as PC copyable footprints (linear rows, 256-byte pitch). Make sure the memory the
+    // game reserves is big enough for that layout.
+    if (n == 1 && pc[0].Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && info.SizeInBytes != UINT64_MAX) {
+        UINT64 total = 0;
+        dev->GetCopyableFootprints(&pc[0], 0, subresource_count(pc[0]), 0, nullptr, nullptr, nullptr, &total);
+        if (total > info.SizeInBytes) {
+            UINT64 a = info.Alignment ? info.Alignment : 65536;
+            info.SizeInBytes = (total + a - 1) / a * a;
+        }
+    }
+    static volatile LONG logs = 0;
+    if (InterlockedIncrement(&logs) <= 30 && n)
+        lh::log("device #25 GetResourceAllocationInfo(%u descs; first: dim %d, %llux%ux%u, mips %u, format %d, layout %d, flags 0x%x, align 0x%llx) -> %llu bytes, align 0x%llx",
+                n, (int)descs[0].Dimension, descs[0].Width, descs[0].Height, (unsigned)descs[0].DepthOrArraySize,
+                (unsigned)descs[0].MipLevels, (int)descs[0].Format, (int)descs[0].Layout, (unsigned)descs[0].Flags,
+                descs[0].Alignment, info.SizeInBytes, info.Alignment);
+    *ret = info;
+    return ret;
+}
+
+// ------------------------------------------------------------------ committed resources
+// device #27 CreateCommittedResource(heapProps, heapFlags, desc, state, clear, riid, &res) - PC
+//   signature (game+0x142481b91: readback buffers for queries, state COPY_DEST).
+// device #127 (Xbox): the 10-argument CreateCommittedResource3 shape - (heapProps, heapFlags,
+//   desc, initialLayout, clear, protectedSession, numCastableFormats, castableFormats, riid,
+//   &res) - used for the 3840x2160 RGBA8 display surface with HEAP_FLAG_ALLOW_DISPLAY
+//   (game+0x193e150). The desc is a D3D12_RESOURCE_DESC1; its first part is D3D12_RESOURCE_DESC.
+// Both become a plain PC committed resource. Buffers keep their real GPU address, which is also
+// entered in the address table so views and commands that use it translate to itself.
+HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heapFlags, const D3D12_RESOURCE_DESC* desc,
+                       UINT /*xboxLayout*/, const D3D12_CLEAR_VALUE* clear, void** out, const char* who, bool accountInGameMemory) {
+    if (!out || !props || !desc) return E_POINTER;
+    *out = nullptr;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    D3D12_HEAP_PROPERTIES hp = *props;
+    hp.CreationNodeMask = hp.VisibleNodeMask = 0;
+    D3D12_RESOURCE_DESC rd = *desc;
+    rd.Flags = (D3D12_RESOURCE_FLAGS)(rd.Flags & 0x7F);
+    host_texture_desc(rd);
+    const bool rtds = (rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    // Heaps that need a fixed starting state on PC.
+    D3D12_RESOURCE_STATES state = hp.Type == D3D12_HEAP_TYPE_UPLOAD     ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                : hp.Type == D3D12_HEAP_TYPE_READBACK   ? D3D12_RESOURCE_STATE_COPY_DEST
+                                                                        : D3D12_RESOURCE_STATE_COMMON;
+    UINT flags = heapFlags & ~0x8u;  // ALLOW_DISPLAY: Lockhart presents through its own swap chain
+    ID3D12Resource* r = nullptr;
+    D3D12_CLEAR_VALUE cv;
+    const D3D12_CLEAR_VALUE* useClear = rtds ? host_clear(clear, rd, &cv) : nullptr;
+    HRESULT hr = dev->CreateCommittedResource(&hp, (D3D12_HEAP_FLAGS)flags, &rd, state, useClear,
+                                              __uuidof(ID3D12Resource), (void**)&r);
+    if (FAILED(hr) && rd.Alignment) {
+        rd.Alignment = 0;
+        hr = dev->CreateCommittedResource(&hp, (D3D12_HEAP_FLAGS)flags, &rd, state, useClear,
+                                          __uuidof(ID3D12Resource), (void**)&r);
+    }
+    static volatile LONG logs = 0;
+    if (InterlockedIncrement(&logs) <= 40 || FAILED(hr))
+        lh::log("device %s committed resource (heap type %d, heap flags 0x%x, dim %d, %llux%ux%u, mips %u, format %d, flags 0x%x) -> 0x%08lX",
+                who, (int)props->Type, heapFlags, (int)desc->Dimension, desc->Width, desc->Height,
+                (unsigned)desc->DepthOrArraySize, (unsigned)desc->MipLevels, (int)desc->Format, (unsigned)desc->Flags,
+                (unsigned long)hr);
+    if (FAILED(hr)) return hr;
+    if (accountInGameMemory) {
+        // On Xbox the runtime allocates a committed resource's memory with XMemAlloc, through the
+        // game's allocation hooks. The game relies on that: while creating its render targets it
+        // installs a hook (game+0x1456a2a60) that carves GPU allocations (attributes with
+        // (a & 0xC000) == 0x8000) out of a 64 MB arena, then asserts the targets used all but
+        // 2 MB of it (game+0x247af25). The PC resource lives in video memory, but the same
+        // allocation is made through the hooks so the game's bookkeeping matches. (The hook only
+        // applies on the thread that installed it - the same thread that creates the targets.)
+        typedef void*(WINAPI * XMemAllocFn)(SIZE_T, ULONGLONG);
+        static auto xalloc = (XMemAllocFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "XMemAlloc");
+        D3D12_RESOURCE_ALLOCATION_INFO info = dev->GetResourceAllocationInfo(0, 1, &rd);
+        // Attributes: allocator id 0x80 in bits 16-23 (the game's hook dispatcher at game+0x144deb430
+        // picks the hook list by that byte; its arena hook is registered on list 0x80), and the
+        // GPU memory kind 0x8000 that the arena hook itself checks for.
+        void* mem = xalloc ? xalloc((SIZE_T)info.SizeInBytes, 0x808000) : nullptr;
+        lh::log("  accounted %llu bytes of game GPU memory at %p (as the Xbox runtime does)", info.SizeInBytes, mem);
+    }
+    void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
+    if (!obj) {
+        r->Release();
+        return E_OUTOFMEMORY;
+    }
+    ResourceData* d = data<ResourceData>(obj);
+    d->real = r;
+    d->desc = *desc;
+    d->committed = true;
+    d->xboxAddress = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? r->GetGPUVirtualAddress() : 0;
+    if (d->xboxAddress) {
+        AcquireSRWLockExclusive(&g_gpuLock);
+        g_gpuRanges[d->xboxAddress] = GpuRange{rd.Width, d->xboxAddress, r};
+        ReleaseSRWLockExclusive(&g_gpuLock);
+    }
+    *out = obj;
+    return S_OK;
+}
+HRESULT WINAPI Device_CreateCommittedResource(void* self, const D3D12_HEAP_PROPERTIES* props, UINT flags,
+                                              const D3D12_RESOURCE_DESC* desc, UINT state, const D3D12_CLEAR_VALUE* clear,
+                                              REFIID, void** out) {
+    return make_committed(self, props, flags, desc, state, clear, out, "#27", false);
+}
+HRESULT WINAPI Device_CreateCommittedResource3X(void* self, const D3D12_HEAP_PROPERTIES* props, UINT flags,
+                                                const D3D12_RESOURCE_DESC* desc, UINT state, const D3D12_CLEAR_VALUE* clear,
+                                                void*, UINT, const void*, REFIID, void** out) {
+    return make_committed(self, props, flags, desc, state, clear, out, "#127", true);
+}
+
+// device #4 SetPrivateData(guid, size, data) - PC; forwarded.
+HRESULT WINAPI Device_SetPrivateData(void* self, REFGUID g, UINT n, const void* p) {
+    return data<DeviceData>(self)->real->SetPrivateData(g, n, p);
+}
+
+// Xbox-only device methods found by scanning the game's call sites, whose results the game does
+// not depend on (driver-version gated settings at game+0x142478698, GPU crash/hang callback
+// registration at game+0x1424745cf, ...). They return S_OK and are logged once each.
+template <int Slot>
+uint64_t WINAPI Device_Ignored(void*, uint64_t a, uint64_t b, uint64_t c) {
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1) == 0)
+        lh::log("device #%d (Xbox-only, no PC equivalent) args(0x%llx, 0x%llx, 0x%llx) -> S_OK, ignored", Slot, a, b, c);
+    return 0;
+}
+
+// device #61 (Xbox): CreateSampler with the Xbox sampler desc (0x54+ bytes, not the PC layout),
+// written into the game's sampler descriptor memory (game+0x1412b9800, then copied to a shadow
+// heap with #24). Built at game+0x1412b96b0 from the game's packed sampler state:
+//   +0x04/+0x08  0/1 flags     +0x0c/+0x10  values that look like address modes
+//   +0x14        from an anisotropy table      +0x18/+0x1c/+0x20  three small enums (bytes)
+//   +0x24        two floats (LOD range?)       +0x30  float (LOD bias?)
+//   +0x34        5-bit value (comparison?)     +0x40  anisotropy count   +0x44  4 floats (border)
+// The exact Xbox layout is not public; Lockhart builds a reasonable PC sampler from the fields
+// it can recognise and logs the raw bytes of the first ones so the mapping can be refined.
+static float fclamp(float v, float lo, float hi, float dflt) { return (v == v && v >= lo && v <= hi) ? v : dflt; }
+void WINAPI Device_CreateSamplerX(void* self, const uint8_t* x, uint64_t dest) {
+    static volatile LONG n = 0;
+    if (x && InterlockedIncrement(&n) <= 40) {
+        char hex[0x58 * 2 + 1];
+        for (int i = 0; i < 0x58; i++) snprintf(hex + i * 2, 3, "%02x", x[i]);
+        lh::log("device #61 CreateSamplerX(dest 0x%llx) raw %s", dest, hex);
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!x || !dest_ok(dest, h, "sampler (#61)")) return;
+    auto u32 = [&](int o) { uint32_t v; memcpy(&v, x + o, 4); return v; };
+    auto f32 = [&](int o) { float v; memcpy(&v, x + o, 4); return v; };
+    auto addr = [](uint32_t m) { return (m >= 1 && m <= 5) ? (D3D12_TEXTURE_ADDRESS_MODE)m : D3D12_TEXTURE_ADDRESS_MODE_WRAP; };
+    D3D12_SAMPLER_DESC d = {};
+    UINT aniso = u32(0x40);
+    aniso = aniso < 1 ? 1 : aniso > 16 ? 16 : aniso;
+    d.Filter = aniso > 1 ? D3D12_FILTER_ANISOTROPIC : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    d.MaxAnisotropy = aniso;
+    d.AddressU = addr(u32(0x0c));
+    d.AddressV = addr(u32(0x10));
+    d.AddressW = addr(u32(0x10));
+    d.MipLODBias = fclamp(f32(0x30), -16.f, 15.99f, 0.f);
+    d.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    d.MinLOD = fclamp(f32(0x24), 0.f, 1000.f, 0.f);
+    d.MaxLOD = fclamp(f32(0x28), d.MinLOD, 3.4e38f, 3.4e38f);
+    for (int i = 0; i < 4; i++) d.BorderColor[i] = fclamp(f32(0x44 + 4 * i), -1e6f, 1e6f, 0.f);
+    data<DeviceData>(self)->real->CreateSampler(&d, h);
+    check_removed_after("#61 CreateSamplerX", &d, sizeof(d), nullptr);
+}
+
+// ------------------------------------------------------------------ pipeline states
+// device #86 (Xbox): CreatePipelineState(&{SizeInBytes, pStream}, riid, &pso) - the PC
+// ID3D12Device2::CreatePipelineState shape (game+0x142479a59 builds a 0x2B0-byte stream).
+//
+// This is where the game's compiled shaders arrive. They were compiled for the Xbox GPU; whether
+// a PC driver can use them depends on what is inside their DXBC containers (a portable DXIL part
+// or only the console's native code). Lockhart:
+//   1. walks the stream with the PC subobject layout, unwrapping the root signature,
+//   2. logs every shader's container parts (first pipelines), so we can see what the game ships,
+//   3. asks the PC driver to build the pipeline,
+//   4. if it can't, hands back a stand-in pipeline object so start-up can continue (draws that
+//      use it are not rendered yet) - this is the "shader wall" and is logged as such.
+bool safe_read_bytes(void* dst, const void* src, size_t n) {
+    __try {
+        memcpy(dst, src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// payload size and alignment per PC subobject type (d3d12.h, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE)
+struct SubInfo { uint16_t size, align; };
+const SubInfo kSub[] = {
+    {8, 8},   {16, 8}, {16, 8}, {16, 8}, {16, 8}, {16, 8}, {16, 8},  // root sig, VS PS DS HS GS CS
+    {32, 8},  {328, 4}, {4, 4}, {44, 4}, {52, 4}, {16, 8}, {4, 4},   // SO, blend (8 + 8x40), mask, rast (11 x 4), DS, IL, IB cut
+    {4, 4},   {36, 4}, {4, 4}, {8, 4}, {4, 4}, {16, 8}, {4, 4},      // topology, RTV fmts, DSV fmt, sample, node, cached, flags
+    {56, 4},  {24, 8}, {0, 0}, {16, 8}, {16, 8}, {60, 4}, {44, 4},   // DS1, view inst, (23 unused), AS, MS, DS2, rast1
+    {40, 4},                                                          // rast2
+};
+const char* kSubName[] = {"RootSig", "VS", "PS", "DS", "HS", "GS", "CS", "StreamOut", "Blend", "SampleMask",
+                          "Rasterizer", "DepthStencil", "InputLayout", "IBStripCut", "Topology", "RTFormats",
+                          "DSFormat", "SampleDesc", "NodeMask", "CachedPSO", "Flags", "DepthStencil1",
+                          "ViewInstancing", "?", "AS", "MS", "DepthStencil2", "Rasterizer1", "Rasterizer2"};
+
+void dxbc_checksum(const uint8_t* data, uint32_t size, uint32_t out[4]);
+void describe_shader(const char* stage, const void* code, uint64_t size, bool verbose, bool* hasDxil) {
+    uint8_t head[32];
+    if (!code || size < 32 || !safe_read_bytes(head, code, 32)) {
+        if (verbose) lh::log("    %s: %llu bytes (unreadable)", stage, size);
+        return;
+    }
+    uint32_t magic, count;
+    memcpy(&magic, head, 4);
+    memcpy(&count, head + 28, 4);
+    if (magic != 0x43425844 /* DXBC */ || count > 64) {
+        if (verbose) lh::log("    %s: %llu bytes, not a DXBC container (starts %02x%02x%02x%02x)", stage, size, head[0],
+                             head[1], head[2], head[3]);
+        return;
+    }
+    char parts[64 * 6] = "";
+    size_t o = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = 0, fourcc = 0, psize = 0;
+        if (!safe_read_bytes(&off, (const uint8_t*)code + 32 + 4 * i, 4) || off + 8 > size) break;
+        safe_read_bytes(&fourcc, (const uint8_t*)code + off, 4);
+        safe_read_bytes(&psize, (const uint8_t*)code + off + 4, 4);
+        if (fourcc == 0x4C495844 /* DXIL */) *hasDxil = true;
+        char cc[5] = {(char)(fourcc & 0xFF), (char)(fourcc >> 8 & 0xFF), (char)(fourcc >> 16 & 0xFF), (char)(fourcc >> 24), 0};
+        for (int k = 0; k < 4; k++) if (cc[k] < 32 || cc[k] > 126) cc[k] = '.';
+        o += snprintf(parts + o, sizeof(parts) - o, "%s%s(%u)", i ? " " : "", cc, psize);
+        if (o >= sizeof(parts) - 16) break;
+    }
+    uint32_t have[4] = {0, 0, 0, 0}, want[4] = {0, 0, 0, 0};
+    std::vector<uint8_t> copy(size);
+    if (safe_read_bytes(copy.data(), code, size)) {
+        memcpy(have, copy.data() + 4, 16);
+        dxbc_checksum(copy.data(), (uint32_t)size, want);
+    }
+    // PSV0 lists the resources the shader binds: what the root signature has to provide.
+    if (verbose && copy.size() == size) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t off, cc, ps;
+            memcpy(&off, copy.data() + 32 + 4 * i, 4);
+            if (off + 8 > size) break;
+            memcpy(&cc, copy.data() + off, 4);
+            memcpy(&ps, copy.data() + off + 4, 4);
+            if (cc == 0x30494653 /* SFI0 */ && ps >= 8 && off + 16 <= size) {
+                uint64_t f;
+                memcpy(&f, copy.data() + off + 8, 8);
+                lh::log("      shader feature flags 0x%llx%s", (unsigned long long)f,
+                        (f & (3ull << 25)) ? " (indexes the descriptor heap directly)" : "");
+            }
+            if (cc != 0x30565350 /* PSV0 */ || off + 8 + ps > size) continue;
+            const uint8_t* q = copy.data() + off + 8;
+            const uint8_t* end = q + ps;
+            uint32_t infoSize, nres, bindSize = 16;
+            memcpy(&infoSize, q, 4);
+            q += 4 + infoSize;
+            if (q + 4 > end) break;
+            memcpy(&nres, q, 4);
+            q += 4;
+            if (nres && q + 4 <= end) {
+                memcpy(&bindSize, q, 4);
+                q += 4;
+            }
+            static const char* kRes[] = {"?", "Sampler", "CBV", "SRV", "SRV(raw)", "SRV(struct)", "UAV", "UAV(raw)",
+                                         "UAV(struct)", "UAV(counter)", "SRV(accel)", "FeedbackTex"};
+            for (uint32_t r = 0; r < nres && r < 32 && q + 16 <= end; r++, q += bindSize) {
+                uint32_t t, sp, lo, hi;
+                memcpy(&t, q, 4);
+                memcpy(&sp, q + 4, 4);
+                memcpy(&lo, q + 8, 4);
+                memcpy(&hi, q + 12, 4);
+                lh::log("      binds %s space %u registers %u..%u", t < 12 ? kRes[t] : "?", sp, lo, hi);
+            }
+        }
+    }
+    // Save the first shaders to _lockhart\shaders so they can be examined offline, and log the
+    // DXIL program header (shader model, DXIL version) the PC runtime checks.
+    if (verbose && copy.size() == size) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t off, cc;
+            memcpy(&off, copy.data() + 32 + 4 * i, 4);
+            if (off + 8 + 24 > size) break;
+            memcpy(&cc, copy.data() + off, 4);
+            if (cc != 0x4C495844 /* DXIL */) continue;
+            const uint8_t* h = copy.data() + off + 8;
+            uint32_t pv, dv;
+            memcpy(&pv, h, 4);
+            memcpy(&dv, h + 12, 4);
+            static const char* kKind[] = {"ps", "vs", "gs", "hs", "ds", "cs", "lib", "?", "?", "?", "?", "?", "?", "as", "ms"};
+            uint32_t kind = pv >> 16;
+            lh::log("      DXIL program %s_%u_%u, DXIL version %u.%u", kind < 15 ? kKind[kind] : "?", (pv >> 4) & 0xF, pv & 0xF,
+                    dv >> 8, dv & 0xFF);
+        }
+        static volatile LONG dumped = 0;
+        if (InterlockedIncrement(&dumped) <= 16) {
+            std::wstring dir = lh::game_dir() + L"\\_lockhart\\shaders";
+            lh::ensure_dir(lh::game_dir() + L"\\_lockhart");
+            lh::ensure_dir(dir);
+            wchar_t name[64];
+            swprintf(name, 64, L"\\%08x%08x_%hs.dxbc", have[0], have[1], stage);
+            HANDLE f = CreateFileW((dir + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD w;
+                WriteFile(f, copy.data(), (DWORD)size, &w, nullptr);
+                CloseHandle(f);
+            }
+        }
+    }
+    if (verbose)
+        lh::log("    %s: %llu bytes, DXBC parts: %s; digest %s", stage, size, parts,
+                memcmp(have, want, 16) == 0 ? "valid" : (have[0] | have[1] | have[2] | have[3]) ? "DIFFERENT (Xbox-signed?)" : "ZERO (unsigned)");
+}
+
+void dump_info_queue(void* self) {
+    ID3D12InfoQueue* q = nullptr;
+    if (FAILED(data<DeviceData>(self)->real->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&q))) return;
+    UINT64 n = q->GetNumStoredMessages();
+    for (UINT64 i = 0; i < n && i < 60; i++) {
+        SIZE_T len = 0;
+        q->GetMessage(i, nullptr, &len);
+        std::vector<uint8_t> buf(len);
+        auto m = (D3D12_MESSAGE*)buf.data();
+        if (SUCCEEDED(q->GetMessage(i, m, &len))) lh::log("    d3d12 debug: %s", m->pDescription);
+    }
+    q->ClearStoredMessages();
+    q->Release();
+}
+
+// DXBC container checksum (the "retail" digest D3D checks): MD5 with a custom final block.
+// Same algorithm as Wine/vkd3d-shader's dxbc checksum.
+namespace md5 {
+inline uint32_t rol(uint32_t x, int c) { return (x << c) | (x >> (32 - c)); }
+void transform(uint32_t st[4], const uint8_t blk[64]) {
+    static const uint32_t K[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af,
+        0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+        0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
+        0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97,
+        0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+        0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
+    static const int R[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+                              5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21,
+                              6, 10, 15, 21, 6, 10, 15, 21};
+    uint32_t M[16];
+    memcpy(M, blk, 64);
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    for (int i = 0; i < 64; i++) {
+        uint32_t f;
+        int g;
+        if (i < 16) { f = (b & c) | (~b & d); g = i; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+        else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+        else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+        uint32_t t = d;
+        d = c;
+        c = b;
+        b = b + rol(a + f + K[i] + M[g], R[i]);
+        a = t;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+}
+}  // namespace md5
+void dxbc_checksum(const uint8_t* data, uint32_t size, uint32_t out[4]) {
+    // data = whole container; the checksum covers everything after magic + digest (20 bytes).
+    data += 20;
+    size -= 20;
+    uint32_t st[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+    uint32_t full = size & ~63u, left = size & 63u;
+    for (uint32_t i = 0; i < full; i += 64) md5::transform(st, data + i);
+    uint8_t blk[64];
+    const uint32_t bits = size * 8, tail = (size * 2) | 1;
+    if (left >= 56) {
+        memset(blk, 0, 64);
+        memcpy(blk, data + full, left);
+        blk[left] = 0x80;
+        md5::transform(st, blk);
+        memset(blk, 0, 64);
+        memcpy(blk, &bits, 4);
+        memcpy(blk + 60, &tail, 4);
+        md5::transform(st, blk);
+    } else {
+        memset(blk, 0, 64);
+        memcpy(blk, &bits, 4);
+        memcpy(blk + 4, data + full, left);
+        blk[4 + left] = 0x80;
+        memcpy(blk + 60, &tail, 4);
+        md5::transform(st, blk);
+    }
+    memcpy(out, st, 16);
+}
+// Rebuild a container keeping only the parts a PC runtime knows (drops SFI0/PRIV and anything
+// Xbox-specific) and sign it with the checksum.
+std::vector<uint8_t>* pc_container(const uint8_t* src, size_t size) {
+    uint32_t count;
+    memcpy(&count, src + 28, 4);
+    static const uint32_t keep[] = {0x31475349 /*ISG1*/, 0x3147534F /*OSG1*/, 0x30565350 /*PSV0*/, 0x48534148 /*HASH*/,
+                                    0x4C495844 /*DXIL*/, 0x30535452 /*RTS0*/, 0x31475350 /*PSG1*/};
+    std::vector<std::pair<const uint8_t*, uint32_t>> parts;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off, cc, ps;
+        memcpy(&off, src + 32 + 4 * i, 4);
+        if (off + 8 > size) return nullptr;
+        memcpy(&cc, src + off, 4);
+        memcpy(&ps, src + off + 4, 4);
+        for (uint32_t k : keep)
+            if (cc == k) parts.push_back({src + off, ps + 8});
+    }
+    auto* out = new std::vector<uint8_t>(32 + 4 * parts.size());
+    uint32_t off = (uint32_t)out->size();
+    for (size_t i = 0; i < parts.size(); i++) {
+        memcpy(out->data() + 32 + 4 * i, &off, 4);
+        out->insert(out->end(), parts[i].first, parts[i].first + parts[i].second);
+        off += parts[i].second;
+    }
+    uint32_t magic = 0x43425844, version = 1, total = (uint32_t)out->size(), n = (uint32_t)parts.size();
+    memcpy(out->data(), &magic, 4);
+    memcpy(out->data() + 20, &version, 4);
+    memcpy(out->data() + 24, &total, 4);
+    memcpy(out->data() + 28, &n, 4);
+    uint32_t sum[4];
+    dxbc_checksum(out->data(), total, sum);
+    memcpy(out->data() + 4, sum, 16);
+    return out;  // kept alive for the process (pipelines are few and small)
+}
+
+#include "translated_host.h"
+#include "record.h"
+#include "rect_gs_compile.h"
+
+// The subobjects of a PC-layout pipeline stream: (type, payload offset). False if the layout
+// is not one the PC knows.
+struct StreamSub { uint32_t type; size_t payload; };
+bool walk_stream(const uint8_t* s, size_t n, std::vector<StreamSub>* subs) {
+    for (size_t off = 0; off + 4 <= n;) {
+        uint32_t type;
+        memcpy(&type, s + off, 4);
+        if (type >= sizeof(kSub) / sizeof(kSub[0]) || !kSub[type].size) return false;
+        size_t payload = off + kSub[type].align;
+        if (payload + kSub[type].size > n) return false;
+        subs->push_back({type, payload});
+        off = (payload + kSub[type].size + 7) & ~(size_t)7;
+    }
+    return true;
+}
+
+ID3D12Device2* device2(void* self) {
+    static ID3D12Device2* d2 = nullptr;
+    if (!d2) data<DeviceData>(self)->real->QueryInterface(__uuidof(ID3D12Device2), (void**)&d2);
+    return d2;
+}
+void** g_psoVt;
+volatile LONG g_psoTotal = 0, g_psoReal = 0, g_psoStandIn = 0;
+
+// First choice for every pipeline: VIctory's offline translation of each shader stage (see
+// vsh.h, translated_host.h). The title's stream keeps its state; the shaders become the
+// translated DXIL and the root signature the host one built from them.
+// S_OK: *out is the pipeline. Anything else: not translatable here (caller falls back).
+HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, bool verbose, void** out) {
+    std::vector<uint8_t> s(desc->SizeInBytes);
+    memcpy(s.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
+    std::vector<StreamSub> subs;
+    if (!walk_stream(s.data(), s.size(), &subs) || !device2(self)) return E_INVALIDARG;
+    void* titleRoot = nullptr;
+    size_t rootAt = SIZE_MAX;
+    std::vector<TranslatedStage> stages;
+    std::vector<size_t> codeAt;
+    for (const StreamSub& sub : subs) {
+        if (sub.type == 0) {
+            memcpy(&titleRoot, s.data() + sub.payload, 8);
+            rootAt = sub.payload;
+            continue;
+        }
+        if (!((sub.type >= 1 && sub.type <= 6) || sub.type == 24 || sub.type == 25)) continue;
+        D3D12_SHADER_BYTECODE bc;
+        memcpy(&bc, s.data() + sub.payload, sizeof(bc));
+        if (!bc.pShaderBytecode || !bc.BytecodeLength) continue;
+        const lh::vsh::HostShader* t = find_translation(bc.pShaderBytecode, (size_t)bc.BytecodeLength, false);
+        if (!t) {
+            if (verbose) lh::log("  translated: no translation for the %s", kSubName[sub.type]);
+            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        }
+        if (t->hasRayQueries) return E_NOTIMPL;
+        // For mesh pipelines the stage comes from the translation: the console stream puts its mesh shader in the
+        // subobject PC numbers 24 (amplification), so the driver saw ms_6_6 as an AS ("Cannot
+        // deduce Pipeline State type"). A mesh shader is retagged as PC subobject 25 (MS).
+        // VS and PS keep their subobject's meaning (a console VS may be compiled for another
+        // hardware stage); only the 24/25 pair is decided by the translation.
+        D3D12_SHADER_VISIBILITY vis = sub.type == 1 ? D3D12_SHADER_VISIBILITY_VERTEX
+                                    : sub.type == 2 ? D3D12_SHADER_VISIBILITY_PIXEL
+                                    : (sub.type == 24 || sub.type == 25) && t->stage == lh::vsh::Ms ? D3D12_SHADER_VISIBILITY_MESH
+                                    : D3D12_SHADER_VISIBILITY_ALL;
+        if (vis == D3D12_SHADER_VISIBILITY_ALL) {
+            if (verbose) lh::log("  translated: %s stage (VSH stage %u) is not translated (only VS, PS, MS)", kSubName[sub.type], t->stage);
+            return E_NOTIMPL;
+        }
+        if (vis == D3D12_SHADER_VISIBILITY_MESH && sub.type != 25) {
+            if (sub.type != 24) return E_NOTIMPL;  // same 16-byte payload, 8-aligned: retag in place
+            const uint32_t ms = 25;
+            memcpy(s.data() + sub.payload - kSub[24].align, &ms, 4);
+        }
+        stages.push_back({t, vis});
+        codeAt.push_back(sub.payload);
+    }
+    if (stages.empty() || rootAt == SIZE_MAX) return E_INVALIDARG;
+    // Console topology types (VIctory pipeline/host.rs): 19 rectangles, 32 quads. Both draw as
+    // triangles; a rectangle pipeline gets the geometry stage that completes each rectangle from
+    // its three vertices (rect_gs.h, made here). Quads are drawn as triangle lists, as VIctory
+    // does.
+    const std::vector<uint8_t>* rectGs = nullptr;
+    for (const StreamSub& sub : subs) {
+        if (sub.type != 14) continue;  // PRIMITIVE_TOPOLOGY
+        uint32_t topo;
+        memcpy(&topo, s.data() + sub.payload, 4);
+        if (topo != 19 && topo != 32) continue;
+        if (topo == 19) {
+            const lh::vsh::HostShader *vs = nullptr, *ps = nullptr;
+            for (const TranslatedStage& st : stages) {
+                if (st.visibility == D3D12_SHADER_VISIBILITY_VERTEX) vs = st.shader;
+                if (st.visibility == D3D12_SHADER_VISIBILITY_PIXEL) ps = st.shader;
+            }
+            rectGs = rect_gs_for(vs, ps);
+            if (!rectGs) {
+                if (verbose) lh::log("  translated: a rectangle pipeline without its geometry stage");
+                return E_NOTIMPL;
+            }
+        }
+        const uint32_t triangle = 3;
+        memcpy(s.data() + sub.payload, &triangle, 4);
+    }
+    auto* tp = new TranslatedPipeline;
+    tp->rects = rectGs != nullptr;
+    tp->titleRoot = titleRoot;
+    ID3D12RootSignature* root = host_root_signature(data<DeviceData>(self)->real, stages.data(), stages.size(), false, &tp->stages);
+    if (!root) {
+        delete tp;
+        return E_FAIL;
+    }
+    tp->hostRoot = root;
+    memcpy(s.data() + rootAt, &root, 8);
+    for (size_t i = 0; i < stages.size(); i++) {
+        D3D12_SHADER_BYTECODE bc{stages[i].shader->dxil.data(), stages[i].shader->dxil.size()};
+        memcpy(s.data() + codeAt[i], &bc, sizeof(bc));
+    }
+    // Xbox-only pipeline flags are invalid on PC.
+    for (const StreamSub& sub : subs)
+        if (sub.type == 20) memset(s.data() + sub.payload, 0, 4);
+    // Xbox-only render-target / depth formats -> PC ones (as the textures themselves).
+    for (const StreamSub& sub : subs) {
+        if (sub.type == 15) {  // D3D12_RT_FORMAT_ARRAY: 8 formats, then the count
+            uint32_t* f = (uint32_t*)(s.data() + sub.payload);
+            for (int i = 0; i < 8; i++) f[i] = pc_format(f[i]);
+        } else if (sub.type == 16) {
+            uint32_t* f = (uint32_t*)(s.data() + sub.payload);
+            *f = pc_format(*f);
+        }
+    }
+    if (rectGs) {  // one more subobject: GS (type 5, D3D12_SHADER_BYTECODE, 8-aligned)
+        s.resize((s.size() + 7) & ~(size_t)7);
+        const size_t at = s.size();
+        s.resize(at + 24, 0);
+        const uint32_t gsType = 5;
+        memcpy(s.data() + at, &gsType, 4);
+        D3D12_SHADER_BYTECODE gs{rectGs->data(), rectGs->size()};
+        memcpy(s.data() + at + 8, &gs, sizeof(gs));
+    }
+    ID3D12PipelineState* real = nullptr;
+    D3D12_PIPELINE_STATE_STREAM_DESC pd{s.size(), s.data()};
+    HRESULT hr = device2(self)->CreatePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&real);
+    if (FAILED(hr)) {
+        static volatile LONG refused = 0;
+        LONG k = InterlockedIncrement(&refused);
+        if (verbose || k <= 8 || (k & (k - 1)) == 0) {
+            lh::log("  translated pipeline refused by the driver (0x%08lX, %ld so far)", (unsigned long)hr, k);
+            dump_info_queue(self);
+        }
+        delete tp;
+        return hr;
+    }
+    hr = wrap<UnknownData>("ID3D12PipelineState (Xbox, translated)", g_psoVt, real, out);
+    if (SUCCEEDED(hr)) remember_pipeline(*out, tp);
+    return hr;
+}
+
+HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID, void** out) {
+    if (!out || !desc) return E_POINTER;
+    *out = nullptr;
+    const LONG index = InterlockedIncrement(&g_psoTotal);
+    const bool verbose = index <= 12;
+    std::vector<uint8_t> pc(desc->SizeInBytes);
+    memcpy(pc.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
+    bool parsed = true, anyShader = false, allDxil = true;
+    if (verbose) lh::log("device #86 CreatePipelineState #%ld (stream %zu bytes):", index, (size_t)desc->SizeInBytes);
+    for (size_t off = 0; off + 4 <= pc.size();) {
+        uint32_t type;
+        memcpy(&type, pc.data() + off, 4);
+        if (type >= sizeof(kSub) / sizeof(kSub[0]) || !kSub[type].size) {
+            if (verbose) lh::log("    subobject type %u at +0x%zx is not a PC type - stream not translatable yet", type, off);
+            parsed = false;
+            break;
+        }
+        size_t payload = off + kSub[type].align;  // 4-byte type, payload aligned to its own alignment
+        if (kSub[type].align == 4) payload = off + 4;
+        if (payload + kSub[type].size > pc.size()) { parsed = false; break; }
+        uint8_t* p = pc.data() + payload;
+        if (type == 0) {  // root signature: our wrapper -> real
+            void* w;
+            memcpy(&w, p, 8);
+            IUnknown* r = nullptr;
+            if (w && !safe_read_bytes(&r, lh::probe_data(w), sizeof(r))) {
+                if (verbose) lh::log("    root signature pointer %p is not readable - stream misparsed?", w);
+                parsed = false;
+                break;
+            }
+            memcpy(p, &r, 8);
+        } else if ((type >= 1 && type <= 6) || type == 24 || type == 25) {
+            D3D12_SHADER_BYTECODE bc;
+            memcpy(&bc, p, sizeof(bc));
+            if (bc.pShaderBytecode && bc.BytecodeLength) {
+                bool dxil = false;
+                anyShader = true;
+                describe_shader(kSubName[type], bc.pShaderBytecode, bc.BytecodeLength, verbose, &dxil);
+                allDxil = allDxil && dxil;
+            }
+        }
+        if (verbose) lh::log("    +0x%03zx %s", off, kSubName[type]);
+        off = (payload + kSub[type].size + 7) & ~(size_t)7;
+    }
+    if (parsed && anyShader) {
+        HRESULT th = create_translated_graphics(self, desc, verbose, out);
+        if (SUCCEEDED(th)) {
+            LONG r = InterlockedIncrement(&g_psoReal);
+            static volatile LONG tx = 0;
+            LONG t = InterlockedIncrement(&tx);
+            if (verbose || (t & (t - 1)) == 0) lh::log("  -> translated pipeline #%ld (%ld real so far)", t, r);
+            return S_OK;
+        }
+    }
+    HRESULT hr = E_FAIL;
+    ID3D12PipelineState* real = nullptr;
+    if (parsed && device2(self)) {
+        D3D12_PIPELINE_STATE_STREAM_DESC pd{pc.size(), pc.data()};
+        hr = device2(self)->CreatePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&real);
+    }
+    if (FAILED(hr) && parsed && device2(self)) {
+        if (verbose) dump_info_queue(self);
+        // Second try: shaders re-packed with only PC parts and freshly signed.
+        for (size_t off = 0; off + 4 <= pc.size();) {
+            uint32_t type;
+            memcpy(&type, pc.data() + off, 4);
+            if (type >= sizeof(kSub) / sizeof(kSub[0]) || !kSub[type].size) break;
+            size_t payload = off + (kSub[type].align == 4 ? 4 : 8);
+            if ((type >= 1 && type <= 6) || type == 24 || type == 25) {
+                D3D12_SHADER_BYTECODE bc;
+                memcpy(&bc, pc.data() + payload, sizeof(bc));
+                if (bc.pShaderBytecode && bc.BytecodeLength >= 32) {
+                    if (auto* re = pc_container((const uint8_t*)bc.pShaderBytecode, bc.BytecodeLength)) {
+                        bc.pShaderBytecode = re->data();
+                        bc.BytecodeLength = re->size();
+                        memcpy(pc.data() + payload, &bc, sizeof(bc));
+                    }
+                }
+            }
+            off = (payload + kSub[type].size + 7) & ~(size_t)7;
+        }
+        D3D12_PIPELINE_STATE_STREAM_DESC pd2{pc.size(), pc.data()};
+        HRESULT hr2 = device2(self)->CreatePipelineState(&pd2, __uuidof(ID3D12PipelineState), (void**)&real);
+        if (verbose) {
+            lh::log("  retry with re-packed, re-signed shaders -> 0x%08lX", (unsigned long)hr2);
+            if (FAILED(hr2)) dump_info_queue(self);
+        }
+        if (SUCCEEDED(hr2)) hr = hr2;
+    }
+    if (SUCCEEDED(hr)) {
+        InterlockedIncrement(&g_psoReal);
+        if (verbose) lh::log("  -> real PC pipeline created");
+        return wrap<UnknownData>("ID3D12PipelineState (Xbox)", g_psoVt, real, out);
+    }
+    LONG stand = InterlockedIncrement(&g_psoStandIn);
+    if (verbose || (stand & (stand - 1)) == 0)
+        lh::log("  -> PC driver refused (0x%08lX; %s) - stand-in pipeline #%ld (%ld real so far). SHADER WALL", (unsigned long)hr,
+                !parsed ? "stream layout differs" : !anyShader ? "no shaders" : allDxil ? "shaders have DXIL" : "shaders have no DXIL part",
+                stand, g_psoReal);
+    void* obj = lh::make_probe_object("ID3D12PipelineState (Xbox, stand-in)", g_psoVt, sizeof(UnknownData));
+    if (!obj) return E_OUTOFMEMORY;
+    *out = obj;
+    return S_OK;
+}
+
+// Log a root signature's layout (what it provides to shaders), via the PC deserializer.
+void describe_root_signature(const void* blob, SIZE_T size) {
+    typedef HRESULT(WINAPI * DeserFn)(const void*, SIZE_T, REFIID, void**);
+    static auto deser = (DeserFn)GetProcAddress(pc_d3d12(), "D3D12CreateVersionedRootSignatureDeserializer");
+    ID3D12VersionedRootSignatureDeserializer* d = nullptr;
+    if (!deser || FAILED(deser(blob, size, __uuidof(ID3D12VersionedRootSignatureDeserializer), (void**)&d))) return;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
+    if (SUCCEEDED(d->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v)) && v) {
+        const D3D12_ROOT_SIGNATURE_DESC1& r = v->Desc_1_1;
+        lh::log("    root signature: %u parameters, %u static samplers, flags 0x%x", r.NumParameters, r.NumStaticSamplers,
+                (unsigned)r.Flags);
+        static const char* kRange[] = {"SRV", "UAV", "CBV", "Sampler"};
+        for (UINT i = 0; i < r.NumParameters; i++) {
+            const D3D12_ROOT_PARAMETER1& p = r.pParameters[i];
+            switch (p.ParameterType) {
+                case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+                    lh::log("      [%u] table, %u ranges, visibility %d", i, p.DescriptorTable.NumDescriptorRanges,
+                            (int)p.ShaderVisibility);
+                    for (UINT k = 0; k < p.DescriptorTable.NumDescriptorRanges; k++) {
+                        const D3D12_DESCRIPTOR_RANGE1& g = p.DescriptorTable.pDescriptorRanges[k];
+                        lh::log("          %s x%d from register %u space %u (offset %d, flags 0x%x)",
+                                (unsigned)g.RangeType < 4 ? kRange[g.RangeType] : "?", (int)g.NumDescriptors,
+                                g.BaseShaderRegister, g.RegisterSpace, (int)g.OffsetInDescriptorsFromTableStart, (unsigned)g.Flags);
+                    }
+                    break;
+                case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+                    lh::log("      [%u] %u constants at b%u space %u, visibility %d", i, p.Constants.Num32BitValues,
+                            p.Constants.ShaderRegister, p.Constants.RegisterSpace, (int)p.ShaderVisibility);
+                    break;
+                default:
+                    lh::log("      [%u] root %s at register %u space %u, visibility %d", i,
+                            p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ? "CBV"
+                            : p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ? "SRV" : "UAV",
+                            p.Descriptor.ShaderRegister, p.Descriptor.RegisterSpace, (int)p.ShaderVisibility);
+            }
+        }
+    }
+    d->Release();
+}
+
+void log_bytes(const char* what, const void* p, size_t n) {
+    char line[3 * 64 + 1];
+    for (size_t o = 0; o < n; o += 64) {
+        size_t k = n - o < 64 ? n - o : 64, w = 0;
+        uint8_t buf[64];
+        if (!safe_read_bytes(buf, (const uint8_t*)p + o, k)) {
+            lh::log("%s +0x%zx: (unreadable)", what, o);
+            return;
+        }
+        for (size_t i = 0; i < k; i++) w += snprintf(line + w, sizeof(line) - w, "%02x", buf[i]);
+        lh::log("%s +0x%03zx: %s", what, o, line);
+    }
+}
+
+// device #57 (Xbox): another pipeline-state creation (riid IID_ID3D12PipelineState), from
+// game+0x142477552 with the desc at cache entry +0x40 (first field set just before the call).
+// Layout not identified yet: log it and hand back a stand-in so start-up continues.
+// Identified (VIctory device.rs): #57 = 0x1c8 DeserializeGraphicsPipelineStateX and #67 = 0x218
+// DeserializeComputePipelineStateX - pipelines the game cached in the console driver's own form.
+// Refusing them (out null, E_NOTIMPL) makes the game build the pipeline from its shader
+// containers instead (#86 CreatePipelineState / #62 CreateComputePipelineStateX), which the
+// offline translations cover. Answering S_OK with a stand-in made it skip that and keep empty
+// shader programs (the crash at game+0xb5a5f8 reading a program's +0x68).
+HRESULT WINAPI Device_DeserializePipelineX(void* self, const void* desc, REFIID, void** out, int slot) {
+    if (out) *out = nullptr;
+    static volatile LONG n[2] = {0, 0};
+    LONG k = InterlockedIncrement(&n[slot == 67]);
+    if (k == 1 || (k & (k - 1)) == 0)
+        lh::log("device #%d Deserialize%sPipelineStateX #%ld - refused (E_NOTIMPL): the game builds it from its shader containers", slot,
+                slot == 67 ? "Compute" : "Graphics", k);
+    return E_NOTIMPL;
+}
+HRESULT WINAPI Device_CreatePipelineState57(void* self, const void* desc, REFIID riid, void** out) {
+    return Device_DeserializePipelineX(self, desc, riid, out, 57);
+}
+HRESULT WINAPI Device_DeserializeCompute67(void* self, const void* desc, REFIID riid, void** out) {
+    return Device_DeserializePipelineX(self, desc, riid, out, 67);
+}
+
+// device #108: GetResourceAllocationInfo1(visibleMask, count, descs, D3D12_RESOURCE_ALLOCATION_INFO1* perDesc)
+// -> struct (Xbox ABI: result pointer first). game+0x140abfd80 asks with alignment 4 KB first and
+// again with 0 if that is refused (PC answers 64 KB alignment for most resources).
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Device_GetResourceAllocationInfo1(D3D12_RESOURCE_ALLOCATION_INFO* ret, void* self, UINT mask,
+                                                                        UINT n, const D3D12_RESOURCE_DESC* descs,
+                                                                        D3D12_RESOURCE_ALLOCATION_INFO1* each) {
+    order_sret(ret, self);
+    Device_GetResourceAllocationInfo(ret, self, mask, n, descs);
+    if (each) {
+        UINT64 off = 0;
+        for (UINT i = 0; i < n; i++) {
+            D3D12_RESOURCE_ALLOCATION_INFO one;
+            Device_GetResourceAllocationInfo(&one, self, mask, 1, descs + i);
+            UINT64 a = one.Alignment ? one.Alignment : 1;
+            off = (off + a - 1) / a * a;
+            each[i].Offset = off;
+            each[i].Alignment = one.Alignment;
+            each[i].SizeInBytes = one.SizeInBytes;
+            off += one.SizeInBytes;
+        }
+    }
+    return ret;
+}
+
+// device #67 (Xbox): CreateComputePipelineState(desc, riid, &pso). From game+0x142480050 the
+// desc lives in the game's pipeline cache entry with the root signature written into its first
+// field just before the call - the D3D12_COMPUTE_PIPELINE_STATE_DESC layout {root signature,
+// CS bytecode, node mask, cached PSO, flags}. Called from many worker threads at once.
+HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* x, REFIID, void** out);
+// device #62 (Xbox, 0x1f0): CreateComputePipelineStateX(desc, extension count, extensions, riid,
+// out) - the plain compute description {root signature, CS bytecode, ...} plus console shader
+// settings (ignored, as VIctory does).
+HRESULT WINAPI Device_CreateComputePipelineStateX(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* x, UINT, const void*, REFIID riid,
+                                                  void** out) {
+    return Device_CreateComputePipelineState(self, x, riid, out);
+}
+HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* x, REFIID, void** out) {
+    if (!out || !x) return E_POINTER;
+    *out = nullptr;
+    const LONG index = InterlockedIncrement(&g_psoTotal);
+    static volatile LONG cs = 0;
+    const bool verbose = InterlockedIncrement(&cs) <= 6;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pc = *x;
+    pc.NodeMask = 0;
+    pc.CachedPSO = {};
+    pc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;  // Xbox-only bits (0x180, 0x240, ...) are invalid on PC
+    if (verbose) {
+        log_bytes("  desc", x, 0x40);
+        if (x->CS.pShaderBytecode && x->CS.BytecodeLength < 4096) log_bytes("  CS bytes", x->CS.pShaderBytecode, (size_t)x->CS.BytecodeLength);
+    }
+    if (x->CS.BytecodeLength < 32) {
+        // Not a shader container: a small Xbox reference (seen: 28 bytes). Not understood yet.
+        LONG stand = InterlockedIncrement(&g_psoStandIn);
+        if (verbose || (stand & (stand - 1)) == 0)
+            lh::log("  -> compute shader is a %zu-byte Xbox reference, not a container - stand-in #%ld", (size_t)x->CS.BytecodeLength, stand);
+        void* obj = lh::make_probe_object("ID3D12PipelineState (Xbox, stand-in)", g_psoVt, sizeof(UnknownData));
+        if (!obj) return E_OUTOFMEMORY;
+        *out = obj;
+        return S_OK;
+    }
+    IUnknown* realRoot = nullptr;
+    bool ok = true;
+    if (x->pRootSignature && !safe_read_bytes(&realRoot, lh::probe_data((void*)x->pRootSignature), sizeof(realRoot))) ok = false;
+    pc.pRootSignature = (ID3D12RootSignature*)realRoot;
+    bool dxil = false;
+    if (verbose) {
+        lh::log("device #62 CreateComputePipelineStateX #%ld (root signature %p, CS %p, %zu bytes, flags 0x%x)", index,
+                x->pRootSignature, x->CS.pShaderBytecode, (size_t)x->CS.BytecodeLength, (unsigned)x->Flags);
+        describe_shader("CS", x->CS.pShaderBytecode, x->CS.BytecodeLength, true, &dxil);
+    }
+    HRESULT hr = E_FAIL;
+    ID3D12PipelineState* real = nullptr;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    // First choice: VIctory's offline translation (translated_host.h).
+    if (const lh::vsh::HostShader* t = find_translation(x->CS.pShaderBytecode, (size_t)x->CS.BytecodeLength, false);
+        t && !t->hasRayQueries) {
+        TranslatedStage st{t, D3D12_SHADER_VISIBILITY_ALL};
+        auto* tp = new TranslatedPipeline;
+        tp->compute = true;
+        tp->titleRoot = (void*)x->pRootSignature;
+        if (ID3D12RootSignature* root = host_root_signature(dev, &st, 1, true, &tp->stages)) {
+            tp->hostRoot = root;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+            d.pRootSignature = root;
+            d.CS = {t->dxil.data(), t->dxil.size()};
+            hr = dev->CreateComputePipelineState(&d, __uuidof(ID3D12PipelineState), (void**)&real);
+            if (SUCCEEDED(hr) && SUCCEEDED(wrap<UnknownData>("ID3D12PipelineState (Xbox, translated)", g_psoVt, real, out))) {
+                remember_pipeline(*out, tp);
+                LONG r = InterlockedIncrement(&g_psoReal);
+                static volatile LONG tx = 0;
+                LONG k = InterlockedIncrement(&tx);
+                if (verbose || (k & (k - 1)) == 0) lh::log("  -> translated compute pipeline #%ld (%ld real so far)", k, r);
+                return S_OK;
+            }
+            static volatile LONG refused = 0;
+            LONG k = InterlockedIncrement(&refused);
+            if (verbose || k <= 8 || (k & (k - 1)) == 0) {
+                lh::log("  translated compute pipeline refused by the driver (0x%08lX, %ld so far)", (unsigned long)hr, k);
+                dump_info_queue(self);
+            }
+        }
+        delete tp;
+        hr = E_FAIL;
+    }
+    if (ok) {
+        hr = dev->CreateComputePipelineState(&pc, __uuidof(ID3D12PipelineState), (void**)&real);
+        if (FAILED(hr) && x->CS.pShaderBytecode && x->CS.BytecodeLength >= 32) {
+            if (verbose) dump_info_queue(self);
+            if (auto* re = pc_container((const uint8_t*)x->CS.pShaderBytecode, x->CS.BytecodeLength)) {
+                pc.CS.pShaderBytecode = re->data();
+                pc.CS.BytecodeLength = re->size();
+                hr = dev->CreateComputePipelineState(&pc, __uuidof(ID3D12PipelineState), (void**)&real);
+                if (verbose) lh::log("  retry with re-packed shader -> 0x%08lX", (unsigned long)hr);
+            }
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        LONG r = InterlockedIncrement(&g_psoReal);
+        if (verbose || (r & (r - 1)) == 0) lh::log("  -> real PC compute pipeline (%ld real so far)", r);
+        return wrap<UnknownData>("ID3D12PipelineState (Xbox)", g_psoVt, real, out);
+    }
+    if (verbose) dump_info_queue(self);
+    LONG stand = InterlockedIncrement(&g_psoStandIn);
+    if (verbose || (stand & (stand - 1)) == 0)
+        lh::log("  -> compute pipeline refused (0x%08lX) - stand-in #%ld (%ld real so far)", (unsigned long)hr, stand, g_psoReal);
+    void* obj = lh::make_probe_object("ID3D12PipelineState (Xbox, stand-in)", g_psoVt, sizeof(UnknownData));
+    if (!obj) return E_OUTOFMEMORY;
+    *out = obj;
+    return S_OK;
+}
+
+// Flags PC needs but Xbox root signatures leave out: input assembler (any VS with vertex
+// inputs) and direct descriptor-heap indexing (SM 6.6 ResourceDescriptorHeap[] /
+// SamplerDescriptorHeap[], which the console allows without the flags).
+const D3D12_ROOT_SIGNATURE_FLAGS kAddFlags = (D3D12_ROOT_SIGNATURE_FLAGS)(
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+ID3DBlob* patch_root_signature(const void* blob, SIZE_T size) {
+    typedef HRESULT(WINAPI * DeserFn)(const void*, SIZE_T, REFIID, void**);
+    typedef HRESULT(WINAPI * SerFn)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+    static auto deser = (DeserFn)GetProcAddress(pc_d3d12(), "D3D12CreateVersionedRootSignatureDeserializer");
+    static auto ser = (SerFn)GetProcAddress(pc_d3d12(), "D3D12SerializeVersionedRootSignature");
+    if (!deser || !ser) return nullptr;
+    ID3D12VersionedRootSignatureDeserializer* d = nullptr;
+    if (FAILED(deser(blob, size, __uuidof(ID3D12VersionedRootSignatureDeserializer), (void**)&d))) return nullptr;
+    ID3DBlob* out = nullptr;
+    // (returns the desc directly, no HRESULT)
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = d->GetUnconvertedRootSignatureDesc();
+    if (v) {
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC copy = *v;
+        bool changed = false;
+        if (copy.Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+            changed = (copy.Desc_1_0.Flags & kAddFlags) != kAddFlags;
+            copy.Desc_1_0.Flags |= kAddFlags;
+        } else if (copy.Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+            changed = (copy.Desc_1_1.Flags & kAddFlags) != kAddFlags;
+            copy.Desc_1_1.Flags |= kAddFlags;
+        } else {
+            changed = (copy.Desc_1_2.Flags & kAddFlags) != kAddFlags;
+            copy.Desc_1_2.Flags |= kAddFlags;
+        }
+        ID3DBlob* err = nullptr;
+        if (changed && FAILED(ser(&copy, &out, &err))) out = nullptr;
+        if (err) {
+            lh::log("    root signature re-serialize failed: %s", (const char*)err->GetBufferPointer());
+            err->Release();
+        }
+    }
+    d->Release();  // (the desc points into the deserializer; serialization above is done)
+    return out;
+}
+
+// device #16 CreateRootSignature(nodeMask, blob, size, riid, &root). The blob comes from the
+// game's compiled shaders; PC accepts standard serialized root signatures. Logged either way.
+HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SIZE_T size, REFIID, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    ID3D12RootSignature* rs = nullptr;
+    // Xbox root signatures leave out D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    // which PC requires whenever a vertex shader reads vertex inputs ("Root Signature doesn't
+    // match Vertex Shader"). Re-serialize with that flag added.
+    ID3DBlob* patched = patch_root_signature(blob, size);
+    HRESULT hr = data<DeviceData>(self)->real->CreateRootSignature(
+        0, patched ? patched->GetBufferPointer() : blob, patched ? patched->GetBufferSize() : size,
+        __uuidof(ID3D12RootSignature), (void**)&rs);
+    if (FAILED(hr) && patched) {
+        lh::log("    root signature with added PC flags refused (0x%08lX) - using the original", (unsigned long)hr);
+        hr = data<DeviceData>(self)->real->CreateRootSignature(0, blob, size, __uuidof(ID3D12RootSignature), (void**)&rs);
+    } else if (patched) {
+        static volatile LONG pn = 0;
+        if (InterlockedIncrement(&pn) <= 5) lh::log("    root signature created with PC flags added (input assembler, direct heap indexing)");
+    }
+    if (patched) patched->Release();
+    static volatile LONG n = 0;
+    if (InterlockedIncrement(&n) <= 20 || FAILED(hr)) {
+        const uint8_t* b = (const uint8_t*)blob;
+        uint32_t want[4] = {0, 0, 0, 0};
+        if (size >= 32) dxbc_checksum(b, (uint32_t)size, want);  // checks Lockhart's checksum code too
+        lh::log("device #16 CreateRootSignature(%zu bytes, starts %02x%02x%02x%02x, digest %s) -> 0x%08lX", (size_t)size,
+                size > 0 ? b[0] : 0, size > 1 ? b[1] : 0, size > 2 ? b[2] : 0, size > 3 ? b[3] : 0,
+                size >= 32 && memcmp(b + 4, want, 16) == 0 ? "matches" : "differs", (unsigned long)hr);
+    }
+    if (n <= 20) describe_root_signature(blob, size);
+    if (FAILED(hr)) return hr;
+    return wrap<UnknownData>("ID3D12RootSignature (Xbox)", g_sigVt, rs, out);
+}
+
+ID3D12Device* create_pc_device() {
+    typedef HRESULT(WINAPI * CreateFn)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    auto create = pc_d3d12() ? (CreateFn)GetProcAddress(pc_d3d12(), "D3D12CreateDevice") : nullptr;
+    if (!create) return nullptr;
+    // Use the discrete GPU: on laptops the default adapter is usually the integrated one.
+    // Pick the hardware adapter with the most dedicated video memory.
+    IDXGIAdapter1* best = nullptr;
+    SIZE_T bestMem = 0;
+    if (IDXGIFactory1* f = dxgi_factory()) {
+        IDXGIAdapter1* a = nullptr;
+        for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+            DXGI_ADAPTER_DESC1 d{};
+            a->GetDesc1(&d);
+            lh::log("d3d12: adapter %u \"%ls\" %llu MB%s", i, d.Description,
+                    (unsigned long long)(d.DedicatedVideoMemory >> 20),
+                    (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? " (software)" : "");
+            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && d.DedicatedVideoMemory > bestMem) {
+                if (best) best->Release();
+                best = a;
+                bestMem = d.DedicatedVideoMemory;
+            } else {
+                a->Release();
+            }
+        }
+    }
+    // LH_D3D_DEBUG=1: turn on the D3D12 debug layer (needs Windows "Graphics Tools" optional
+    // feature) so the driver's reasons for refusing things are written to the log.
+    char dbg[8] = "";
+    if (GetEnvironmentVariableA("LH_D3D_DEBUG", dbg, sizeof(dbg)) && dbg[0] == '1') {
+        typedef HRESULT(WINAPI * GetDebugFn)(REFIID, void**);
+        auto getDebug = (GetDebugFn)GetProcAddress(pc_d3d12(), "D3D12GetDebugInterface");
+        ID3D12Debug* debug = nullptr;
+        if (getDebug && SUCCEEDED(getDebug(__uuidof(ID3D12Debug), (void**)&debug))) {
+            debug->EnableDebugLayer();
+            debug->Release();
+            lh::log("d3d12: debug layer enabled (LH_D3D_DEBUG=1)");
+        } else {
+            lh::log("d3d12: LH_D3D_DEBUG=1 but the debug layer is not installed (Settings > Optional features > Graphics Tools)");
+        }
+    }
+    // DRED: on a device removal, where the GPU faulted and how far each list got
+    // (report_removed). Small cost; LH_DRED=0 turns it off.
+    char dred[8] = "";
+    if (!(GetEnvironmentVariableA("LH_DRED", dred, sizeof(dred)) && dred[0] == '0')) {
+        typedef HRESULT(WINAPI * GetDebugFn)(REFIID, void**);
+        auto getDebug = (GetDebugFn)GetProcAddress(pc_d3d12(), "D3D12GetDebugInterface");
+        ID3D12DeviceRemovedExtendedDataSettings* ds = nullptr;
+        if (getDebug && SUCCEEDED(getDebug(__uuidof(ID3D12DeviceRemovedExtendedDataSettings), (void**)&ds))) {
+            ds->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            ds->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            ds->Release();
+            lh::log("d3d12: DRED on (device-removal diagnostics)");
+        }
+    }
+    ID3D12Device* dev = nullptr;
+    HRESULT hr = create(best, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void**)&dev);
+    if (best) best->Release();
+    if (FAILED(hr)) {
+        lh::log("d3d12: PC D3D12CreateDevice failed 0x%08lX", (unsigned long)hr);
+        return nullptr;
+    }
+    LUID luid = dev->GetAdapterLuid();
+    lh::log("d3d12: real PC device created (adapter LUID %08lx:%08lx)", (unsigned long)luid.HighPart,
+            (unsigned long)luid.LowPart);
+    return dev;
+}
+
+}  // namespace
+
+LH_EXPORT(lh_D3D12XboxCreateDevice, "D3D12XboxCreateDevice")
+extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* params, const void* riid, void** device) {
+    lh::log("D3D12XboxCreateDevice(adapter %p)", adapter);
+    log_dwords("params", params, 16);
+    log_guid("riid", riid);
+    if (!device) return S_FALSE;  // "could a device be created?" -> yes
+    static void* instance = [] {
+        g_queueVt = lh::probe_vtable_copy();
+        g_queueVt[6] = (void*)&Object_SetName;
+        // The console's newer queue layout (VIctory queue.rs: every slot from 14 on is two later
+        // than on PC; 14/15 are InsertGpuMarker/InsertTimingMarker). Lockhart had Signal/Wait
+        // at 14/15 before - wrong for this game.
+        g_queueVt[10] = (void*)&Queue_ExecuteCommandLists;
+        for (int i = 11; i <= 15; i++) g_queueVt[i] = (void*)&Queue_Marker;  // SetMarker, Begin/EndEvent, GPU/timing markers
+        g_queueVt[16] = (void*)&Queue_Signal;     // 0x80
+        g_queueVt[17] = (void*)&Queue_Wait;       // 0x88
+        g_queueVt[18] = (void*)&Queue_GetTimestampFrequency;  // 0x90 (game+0x142484180)
+        g_queueVt[19] = (void*)&Queue_ClockCalibration;       // 0x98
+        g_queueVt[23] = (void*)&Queue_SuspendX;   // 0xb8
+        g_queueVt[24] = (void*)&Queue_ResumeX;    // 0xc0
+        g_queueVt[28] = (void*)&Queue_GetDesc;    // 0xe0
+        g_queueVt[31] = (void*)&Queue_CopyPageMappings;  // 0xf8
+        g_queueVt[32] = (void*)&Queue_PresentX;   // 0x100
+        g_queueVt[34] = (void*)&Queue_Signal2X;   // 0x110
+        g_queueVt[35] = (void*)&Queue_ExecuteCommandLists2X;  // 0x118
+        g_queueVt[37] = (void*)&Queue_WaitX;      // 0x128
+        g_allocVt = lh::probe_vtable_copy();
+        g_allocVt[6] = (void*)&Object_SetName;
+        g_allocVt[8] = (void*)&Allocator_Reset;
+        g_allocVt[9] = (void*)&Allocator_SetCallback;
+        g_sigVt = lh::probe_vtable_copy();
+        g_sigVt[6] = (void*)&Object_SetName;
+        g_listVt = lh::probe_vtable_copy();
+        g_listVt[6] = (void*)&Object_SetName;
+        install_list_methods(g_listVt);  // command_list.h
+        install_record_methods(g_listVt);  // record.h (LH_DRAW=0: counted only)
+        g_fenceVt = lh::probe_vtable_copy();
+        g_fenceVt[6] = (void*)&Object_SetName;
+        g_fenceVt[8] = (void*)&Fence_GetCompletedValue;
+        g_fenceVt[9] = (void*)&Fence_SetEventOnCompletion;
+        g_fenceVt[10] = (void*)&Fence_Signal;
+        g_fenceVt[11] = (void*)&Fence_GetCreationFlags;
+        g_fenceVt[12] = (void*)&Fence_GetGPUVirtualAddress;
+        void** vt = lh::probe_vtable_copy();
+        vt[0] = (void*)&Device_QueryInterface;
+        vt[133] = (void*)&Device_CreatePlacedResourceX;
+        vt[14] = (void*)&Device_CreateDescriptorHeap;
+        vt[16] = (void*)&Device_CreateRootSignature;
+        vt[17] = (void*)&Device_CreateConstantBufferView;
+        vt[18] = (void*)&Device_CreateShaderResourceView;
+        vt[19] = (void*)&Device_CreateUnorderedAccessView;
+        vt[20] = (void*)&Device_CreateRenderTargetView;
+        vt[21] = (void*)&Device_CreateDepthStencilView;
+        vt[22] = (void*)&Device_CreateSampler;
+        vt[23] = (void*)&Device_CopyDescriptors;
+        vt[24] = (void*)&Device_CopyDescriptorsSimple;
+        vt[70] = (void*)&Device_CreateShaderResourceViewAtAddress;
+        vt[25] = (void*)&Device_GetResourceAllocationInfo;
+        vt[61] = (void*)&Device_CreateSamplerX;
+        vt[86] = (void*)&Device_CreatePipelineState;
+        vt[62] = (void*)&Device_CreateComputePipelineStateX;
+        vt[67] = (void*)&Device_DeserializeCompute67;
+        vt[57] = (void*)&Device_CreatePipelineState57;
+        vt[108] = (void*)&Device_GetResourceAllocationInfo1;
+        g_psoVt = lh::probe_vtable_copy();
+        g_psoVt[6] = (void*)&Object_SetName;
+        vt[4] = (void*)&Device_SetPrivateData;
+        vt[27] = (void*)&Device_CreateCommittedResource;
+        vt[127] = (void*)&Device_CreateCommittedResource3X;
+        vt[49] = (void*)&Device_Ignored<49>;   // (0x11f, 1) setting, only on new enough drivers
+        vt[50] = (void*)&Device_Ignored<50>;   // registers GPU fault callbacks
+        vt[119] = (void*)&Device_Ignored<119>; // called from inside those callbacks
+        vt[132] = (void*)&Device_Ignored<132>; // (3), right after #50
+        g_heapVt = lh::probe_vtable_copy();
+        g_heapVt[6] = (void*)&Object_SetName;
+        g_heapVt[8] = (void*)&Heap_GetDesc;
+        g_heapVt[9] = (void*)&Heap_GetCPUDescriptorHandleForHeapStart;
+        g_heapVt[10] = (void*)&Heap_GetGPUDescriptorHandleForHeapStart;
+        g_resourceVt = lh::probe_vtable_copy();
+        g_resourceVt[6] = (void*)&Object_SetName;
+        g_resourceVt[8] = (void*)&Resource_Map;
+        g_resourceVt[9] = (void*)&Resource_Unmap;
+        g_resourceVt[10] = (void*)&Resource_GetDesc;
+        g_resourceVt[11] = (void*)&Resource_GetGPUVirtualAddress;
+        vt[6] = (void*)&Object_SetName;
+        vt[8] = (void*)&Device_CreateCommandQueue;
+        vt[26] = (void*)&Device_GetCustomHeapProperties;
+        vt[36] = (void*)&Device_CreateFence;
+        vt[48] = (void*)&Device_CreateCommandQueueX;
+        vt[9] = (void*)&Device_CreateCommandAllocator;
+        vt[15] = (void*)&Device_GetDescriptorHandleIncrementSize;
+        vt[41] = (void*)&Device_CreateCommandSignature;
+        vt[73] = (void*)&Device_CreateCommandListX;
+        vt[78] = (void*)&Device_SetFrameIntervalX;
+        vt[74] = (void*)&Device_RegisterPagePoolX;
+        vt[39] = (void*)&Device_CreateQueryHeap;
+        vt[79] = (void*)&Device_ScheduleFrameEventX;
+        vt[80] = (void*)&Device_WaitFrameEventX;
+        vt[81] = (void*)&Device_GetFrameStatisticsX;
+        void* obj = lh::make_probe_object("ID3D12Device (Xbox)", vt, sizeof(DeviceData));
+        if (obj) g_pcDevice = data<DeviceData>(obj)->real = create_pc_device();
+        return obj;
+    }();
+    *device = instance;
+    return instance ? S_OK : E_OUTOFMEMORY;
+}
+
+// For xg_xs (texture layout): the linear layout Lockhart uses for an Xbox texture desc - PC
+// copyable footprints of the PC version of the resource.
+LH_EXPORT(lh_LockhartFootprints, "LockhartFootprints")
+extern "C" BOOL WINAPI lh_LockhartFootprints(const D3D12_RESOURCE_DESC* xdesc, UINT first, UINT num,
+                                             D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, UINT* rows, UINT64* rowSizes,
+                                             UINT64* total) {
+    if (!g_pcDevice || !xdesc) return FALSE;
+    D3D12_RESOURCE_DESC pc = pc_resource_desc(*xdesc);
+    UINT64 t = UINT64_MAX;
+    g_pcDevice->GetCopyableFootprints(&pc, first, num, 0, layouts, rows, rowSizes, &t);
+    if (total) *total = t;
+    return t != UINT64_MAX;
+}
+
+// For xg_xs: 64 KB tiling of an Xbox texture desc (XGTextureAddressComputer slot 10, used for
+// the game's streamed / sparse textures, game+0x3441f0). Answered by the PC driver for a PC
+// reserved resource of the same texture; the output structs are D3D12's own
+// (D3D12_PACKED_MIP_INFO, D3D12_TILE_SHAPE, D3D12_SUBRESOURCE_TILING), which match XG's.
+// FALSE when PC can't make such a resource (then xg answers "all packed").
+LH_EXPORT(lh_LockhartResourceTiling, "LockhartResourceTiling")
+extern "C" BOOL WINAPI lh_LockhartResourceTiling(const D3D12_RESOURCE_DESC* xdesc, UINT* tiles, D3D12_PACKED_MIP_INFO* packed,
+                                                 D3D12_TILE_SHAPE* shape, UINT* count, UINT first,
+                                                 D3D12_SUBRESOURCE_TILING* tilings) {
+    if (!g_pcDevice || !xdesc || xdesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return FALSE;
+    D3D12_RESOURCE_DESC pc = pc_resource_desc(*xdesc);
+    pc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    pc.Alignment = 0;
+    pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    ID3D12Resource* r = nullptr;
+    if (FAILED(g_pcDevice->CreateReservedResource(&pc, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                                  (void**)&r)) || !r) {
+        static volatile LONG bad = 0;
+        if (InterlockedIncrement(&bad) <= 10)
+            lh::log("XG tiling: PC refuses a reserved %llux%u texture (format %d, %u mips, layout 0x%x)", xdesc->Width,
+                    xdesc->Height, (int)xdesc->Format, (unsigned)xdesc->MipLevels, (unsigned)xdesc->Layout);
+        return FALSE;
+    }
+    UINT n = count ? *count : 0;
+    g_pcDevice->GetResourceTiling(r, tiles, packed, shape, count ? &n : nullptr, first, tilings);
+    if (count) *count = n;
+    r->Release();
+    return TRUE;
+}

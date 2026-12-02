@@ -1,0 +1,21 @@
+# Never commit game files - this repo holds only Lockhart's own code.
+/game/
+/dump/
+*.exe
+*.bin
+*.rpf
+*.xvc
+*.msixvc
+
+# Build output
+/build/
+/out/
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.dll
+.vs/
+lockhart.log
+__pycache__/

@@ -1,0 +1,9 @@
+LIBRARY "XboxBvhBuilder.dll"
+EXPORTS
+    ??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z=lh_bvh_ctor
+    ??1XboxBvhBuilder@@QEAA@XZ=lh_bvh_dtor
+    ?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z=lh_bvh_build
+    ?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z=lh_bvh_copy
+    ?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z=lh_bvh_prebuild
+    ?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z=lh_bvh_rehydrate
+    ?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z=lh_bvh_morton
