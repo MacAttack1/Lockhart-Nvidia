@@ -1245,14 +1245,14 @@ ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, u
         *why = reason;
         return (ID3D12Resource*)nullptr;
     };
+    // VirtualQuery describes the run of pages alike that starts at the page asked about (not where
+    // that run began), so ask at the 64 KB boundary the window would start at.
+    const uint64_t start = address & ~0xFFFFull;
     MEMORY_BASIC_INFORMATION mb{};
-    if (!VirtualQuery((void*)address, &mb, sizeof(mb)) || mb.State != MEM_COMMIT || mb.Type != MEM_PRIVATE ||
+    if (!VirtualQuery((void*)start, &mb, sizeof(mb)) || mb.State != MEM_COMMIT || mb.Type != MEM_PRIVATE ||
         (mb.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        return fail("the memory is not committed private memory");
-    const uint64_t regionStart = (uint64_t)mb.BaseAddress, regionEnd = regionStart + mb.RegionSize;
-    uint64_t start = address & ~0xFFFFull;
-    if (start < regionStart) start = (regionStart + 0xFFFF) & ~0xFFFFull;
-    if (start > address) return fail("the memory before it is not committed alike back to a 64 KB boundary");
+        return fail("the memory from the 64 KB boundary before it is not committed private memory");
+    const uint64_t regionEnd = (uint64_t)mb.BaseAddress + mb.RegionSize;
     const uint64_t need = (address + size + 0xFFFF) & ~0xFFFFull;
     if (need > regionEnd) return fail("the memory after it is not committed alike up to a 64 KB boundary");
     if (need - start > kWindowMax) return fail("the buffer is larger than a window");

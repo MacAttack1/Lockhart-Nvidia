@@ -215,15 +215,65 @@ void release_reservation(Reservation& r) {
     g_res.erase(key);
 }
 
-void* alloc_aligned(void* addr, SIZE_T size, DWORD type, DWORD protect, uint64_t align) {
-    if (!addr && align > kPage && pVirtualAlloc2) {
-        MEM_ADDRESS_REQUIREMENTS req{};
-        req.Alignment = align;
-        MEM_EXTENDED_PARAMETER p{};
-        p.Type = MemExtendedParameterAddressRequirements;
-        p.Pointer = &req;
-        size = (size + align - 1) & ~(align - 1);
-        return pVirtualAlloc2(GetCurrentProcess(), nullptr, size, type, protect, &p, 1);
+// ---- where the game's memory goes in the address space ---------------------------------------
+// The console keeps title memory below 2^40, and the game relies on it: the first run past the
+// start-up screens stopped on the game's own assert (game+0x4ffd879) in a range table whose
+// entries hold 4 KB page numbers in 22-bit fields, given memory at 0x240d39d0000 (Windows' default
+// placement, above 2 TB). VIctory places title memory (decision 0001, xmem.rs address_range): the
+// low 4 GB for 32-bit requests; else from 4 GB up to 2^(47 - field) for the address field at bit 12
+// of the XMem flags, 2^40 without one - and never above 2^37, the reach of the translated shaders'
+// by-address memory directory. Lockhart does the same for every new reservation it makes for the
+// game (XMemVirtualAlloc, its placeholders and mappable ranges, XMemAllocDefault's large blocks).
+constexpr ULONGLONG kXmem32Bit = 4;
+constexpr unsigned kTitleTopBits = 37;
+void title_range(ULONGLONG xflags, ULONG_PTR* lo, ULONG_PTR* hi) {
+    if (xflags & kXmem32Bit) {
+        *lo = 0;
+        *hi = 0xFFFFFFFFull;
+        return;
+    }
+    const unsigned field = (unsigned)((xflags >> 12) & 7);
+    unsigned bits = field ? 47 - field : 40;
+    if (bits > kTitleTopBits) bits = kTitleTopBits;
+    *lo = 1ull << 32;
+    *hi = (1ull << bits) - 1;
+}
+// VirtualAlloc2 with no address given, inside the title's range (and aligned, if asked). Falls back
+// to anywhere (logged) when the range has no room.
+void* alloc_in_title_range(SIZE_T size, DWORD type, DWORD protect, uint64_t align, ULONGLONG xflags, MEM_EXTENDED_PARAMETER* more = nullptr) {
+    MEM_ADDRESS_REQUIREMENTS req{};
+    ULONG_PTR lo, hi;
+    title_range(xflags, &lo, &hi);
+    req.LowestStartingAddress = (void*)lo;
+    req.HighestEndingAddress = (void*)hi;
+    req.Alignment = align > kPage ? align : 0;
+    MEM_EXTENDED_PARAMETER p[2]{};
+    p[0].Type = MemExtendedParameterAddressRequirements;
+    p[0].Pointer = &req;
+    ULONG n = 1;
+    if (more) p[n++] = *more;
+    void* v = pVirtualAlloc2(GetCurrentProcess(), nullptr, size, type, protect, p, n);
+    if (!v) {
+        static volatile LONG logs = 0;
+        if (InterlockedIncrement(&logs) <= 8)
+            lh::log("xmem: no room for 0x%zx bytes in [0x%llx, 0x%llx] (error %lu) - placed anywhere", size, (unsigned long long)lo,
+                    (unsigned long long)hi, GetLastError());
+        if (req.Alignment) {
+            p[0].Pointer = &req;
+            req.LowestStartingAddress = nullptr;
+            req.HighestEndingAddress = nullptr;
+            v = pVirtualAlloc2(GetCurrentProcess(), nullptr, size, type, protect, p, n);
+        } else {
+            v = pVirtualAlloc2(GetCurrentProcess(), nullptr, size, type, protect, more ? more : nullptr, more ? 1 : 0);
+        }
+    }
+    return v;
+}
+
+void* alloc_aligned(void* addr, SIZE_T size, DWORD type, DWORD protect, uint64_t align, ULONGLONG xflags) {
+    if (!addr && pVirtualAlloc2) {
+        if (align > kPage) size = (size + align - 1) & ~(align - 1);
+        return alloc_in_title_range(size, type, protect, align, xflags);
     }
     return realVirtualAlloc(addr, size, type, protect);
 }
@@ -249,7 +299,8 @@ LH_EXPORT(lh_XMemAllocDefault, "XMemAllocDefault")
 extern "C" void* WINAPI lh_XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
     if (size == 0) size = 1;
     if (size >= 16 * 1024) {  // page-granular, 64 KB aligned, already zeroed
-        void* p = realVirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        // In the title's range like the console's (attribute bits are not decoded: 64-bit range).
+        void* p = alloc_in_title_range(size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0, 0);
         if (p) {
             Lock l;
             g_bigAllocs.insert(p);
@@ -316,8 +367,8 @@ extern "C" void* WINAPI lh_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD type,
     const bool wantPlaceholder = (type & MEM_RESERVE_PLACEHOLDER) != 0;
     const bool replacing = (type & MEM_REPLACE_PLACEHOLDER) != 0;
     if (wantPlaceholder) {
-        void* p = pVirtualAlloc2(GetCurrentProcess(), addr, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
-                                 nullptr, 0);
+        void* p = addr ? pVirtualAlloc2(GetCurrentProcess(), addr, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0)
+                       : alloc_in_title_range(size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, 0, xflags);
         if (!p) lh::log("XMemVirtualAlloc: placeholder of 0x%zx bytes failed (error %lu)", size, GetLastError());
         TRACE("  -> game placeholder %p", p);
         return p;
@@ -363,14 +414,9 @@ extern "C" void* WINAPI lh_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD type,
     // Reserve-only with Xbox page sizes: a range that physical pages get mapped into.
     if (large && (wtype & MEM_RESERVE) && !(wtype & MEM_COMMIT)) {
         uint64_t sz = (size + pageSize - 1) & ~(pageSize - 1);
-        MEM_ADDRESS_REQUIREMENTS req{};
-        req.Alignment = pageSize > kPage ? pageSize : 0;
-        MEM_EXTENDED_PARAMETER p{};
-        p.Type = MemExtendedParameterAddressRequirements;
-        p.Pointer = &req;
-        const bool needAlign = !addr && pageSize > kPage;  // 64 KB is already the default granularity
-        auto base = (uint8_t*)pVirtualAlloc2(GetCurrentProcess(), addr, sz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-                                            PAGE_NOACCESS, needAlign ? &p : nullptr, needAlign ? 1 : 0);
+        auto base = (uint8_t*)(addr ? pVirtualAlloc2(GetCurrentProcess(), addr, sz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+                                                     nullptr, 0)
+                                    : alloc_in_title_range(sz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, pageSize, xflags));
         if (!base) {
             lh::log("XMemVirtualAlloc: placeholder reserve of %llu MB failed (error %lu)",
                     (unsigned long long)(sz >> 20), GetLastError());
@@ -392,7 +438,7 @@ extern "C" void* WINAPI lh_XMemVirtualAlloc(void* addr, SIZE_T size, DWORD type,
     }
 
     // Everything else is ordinary memory. Keep 2 MB alignment for large-page requests.
-    void* p = alloc_aligned(addr, size, wtype, wprot, large && !phys64k ? k2MB : 0);
+    void* p = alloc_aligned(addr, size, wtype, wprot, large && !phys64k ? k2MB : 0, xflags);
     if (!p) lh::log("XMemVirtualAlloc: 0x%zx bytes type 0x%lx failed (error %lu)", size, type, GetLastError());
     return p;
 }
