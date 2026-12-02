@@ -115,6 +115,8 @@ ID3D12Device* g_pcDevice;
 // far the GPU got (auto-breadcrumbs); the debug layer's stored messages come last.
 void log_last_debug_messages(int count);
 void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r);
+bool safe_read_bytes(void* dst, const void* src, size_t n);
+std::vector<uint32_t> root_tables_of(void* wrappedRootSignature);
 bool recording_on();                                                         // record.h
 void note_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r);  // record.h
 void record_report(LONG64 presents);                                        // record.h
@@ -1269,6 +1271,8 @@ struct HeapData {
     D3D12_DESCRIPTOR_HEAP_DESC desc;  // the real heap's (NumDescriptors may be capped)
     UINT increment;
     UINT gameCount;  // descriptors the game asked for
+    bool memory;     // CBV/SRV/UAV heap whose CPU handles are memory (the game's, or Lockhart's): tagged
+    uint64_t* volatile made;  // shader-visible: the record key each PC slot was last copied from (record.h)
 };
 void** g_heapVt;
 // Diagnostic: the game's main view heap is larger than PC allows (1,245,184 descriptors against
@@ -1365,13 +1369,33 @@ HRESULT WINAPI Device_CreateDescriptorHeap(void* self, const XboxHeapDesc* x, RE
     d->desc = pc;
     d->increment = dev->GetDescriptorHandleIncrementSize(pc.Type);
     d->gameCount = x->NumDescriptors;
-    if (pc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && pc.NumDescriptors < x->NumDescriptors) g_bigViewHeap = d;
+    if (pc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && pc.NumDescriptors < x->NumDescriptors) {
+        g_bigViewHeap = d;
+        // The translated shaders clamp view indices past the heap to its last slot (VIctory
+        // host_settings: view limit 999999): make that slot a null view, which reads zero.
+        D3D12_SHADER_RESOURCE_VIEW_DESC nv{};
+        nv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        nv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        nv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nv.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(nullptr, &nv,
+                                      {(SIZE_T)(h->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)(pc.NumDescriptors - 1) * d->increment)});
+    }
     d->realCpuStart = h->GetCPUDescriptorHandleForHeapStart().ptr;
     d->gpuStart = (pc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) ? h->GetGPUDescriptorHandleForHeapStart().ptr : 0;
     // Some call sites pass the plain 16-byte PC desc; then the "address/size" fields are whatever
     // follows on the stack. Trust the address only when the size matches the descriptor count.
     const bool gameMemory = x->address && x->size == (uint64_t)x->NumDescriptors * d->increment;
     d->cpuStart = gameMemory ? x->address : d->realCpuStart;
+    if (pc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        // The game copies descriptors as bytes (see begin_record): its CPU handles must be memory
+        // it can read and write. A heap made without memory gets a block of Lockhart's.
+        if (!gameMemory) {
+            void* own = VirtualAlloc(nullptr, (SIZE_T)x->NumDescriptors * d->increment, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (own) d->cpuStart = (uint64_t)own;
+        }
+        d->memory = gameMemory || d->cpuStart != d->realCpuStart;
+    }
     AcquireSRWLockExclusive(&g_heapTableLock);
     g_heapsByCpu[d->cpuStart] = d;
     ReleaseSRWLockExclusive(&g_heapTableLock);
@@ -1387,10 +1411,156 @@ HRESULT WINAPI Device_CreateDescriptorHeap(void* self, const XboxHeapDesc* x, RE
 D3D12_DESCRIPTOR_HEAP_TYPE pc_heap_type(UINT t) {
     return t < 4 ? (D3D12_DESCRIPTOR_HEAP_TYPE)t : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 }
-bool dest_ok(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real, const char* what) {
+// ---- descriptor records: the game copies descriptors as bytes ----------------------------
+// On the console a descriptor is 32 bytes of memory, and the game fills its shader-visible
+// heap by copying those bytes itself (the first recorded run: view creations and descriptor
+// copies only ever wrote descriptors 0..12287 of the 1,245,184-descriptor heap, while every
+// descriptor table pointed into 360,448 and up). VIctory (descriptor/host.rs record_key)
+// handles this by writing a tag into the game's descriptor memory at each view creation and
+// making the host descriptor from the tag it finds where a draw's table points. Lockhart does
+// the same:
+//   * every CBV/SRV/UAV heap has memory behind its CPU handles (the game's own, or a block
+//     Lockhart allocates for heaps made without);
+//   * each view made into such a heap is also made into a record (a CPU-only PC heap; one
+//     record per game descriptor slot, its generation bumped at each write), and the slot's
+//     memory gets the tag {magic, record, generation, check};
+//   * a draw's tables (record.h) copy each tagged descriptor from its record into the PC heap.
+constexpr uint32_t kTagMagic = 0x3156484C;  // "LHV1"
+constexpr UINT kRecords = 262144;
+ID3D12DescriptorHeap* g_recHeap;
+uint64_t g_recCpu;
+UINT g_recInc;
+volatile LONG g_recGen[kRecords];
+volatile LONG g_recCount = 0, g_recGenNext = 0, g_recFull = 0;
+SRWLOCK g_recLock = SRWLOCK_INIT;
+std::map<uint64_t, uint32_t>* g_recBySlot;
+struct PendingRecord {
+    uint64_t game;
+    uint32_t r;
+    D3D12_CPU_DESCRIPTOR_HANDLE realSlot;
+    bool realOk;
+};
+thread_local PendingRecord t_pending;
+
+bool records_ready() {
+    static bool ok = [] {
+        if (!g_pcDevice) return false;
+        D3D12_DESCRIPTOR_HEAP_DESC d{};
+        d.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        d.NumDescriptors = kRecords;
+        HRESULT hr = g_pcDevice->CreateDescriptorHeap(&d, __uuidof(ID3D12DescriptorHeap), (void**)&g_recHeap);
+        lh::log("descriptors: record heap (%u, CPU only) -> 0x%08lX", kRecords, (unsigned long)hr);
+        if (FAILED(hr)) return false;
+        g_recCpu = g_recHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+        g_recInc = g_pcDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        return true;
+    }();
+    return ok;
+}
+// The CBV/SRV/UAV heap with memory that holds game handle `game`, or nullptr.
+HeapData* memory_view_heap(uint64_t game) {
+    HeapData* h = nullptr;
+    AcquireSRWLockShared(&g_heapTableLock);
+    auto it = g_heapsByCpu.upper_bound(game);
+    if (it != g_heapsByCpu.begin()) {
+        HeapData* d = (--it)->second;
+        if (d->memory && game - d->cpuStart < (uint64_t)d->gameCount * d->increment) h = d;
+    }
+    ReleaseSRWLockShared(&g_heapTableLock);
+    return h;
+}
+uint32_t record_for(uint64_t game) {
+    AcquireSRWLockExclusive(&g_recLock);
+    if (!g_recBySlot) g_recBySlot = new std::map<uint64_t, uint32_t>;
+    auto it = g_recBySlot->find(game);
+    uint32_t r;
+    if (it != g_recBySlot->end()) {
+        r = it->second;
+    } else if ((UINT)g_recCount < kRecords) {
+        r = (uint32_t)g_recCount++;
+        (*g_recBySlot)[game] = r;
+    } else {
+        r = UINT32_MAX;
+        if (!InterlockedExchange(&g_recFull, 1))
+            lh::log("descriptors: all %u records in use - further game descriptor slots are not tagged", kRecords);
+    }
+    ReleaseSRWLockExclusive(&g_recLock);
+    return r;
+}
+// A view to be made at `game`: make it into the slot's record instead (`real`); finish_record
+// then copies it to the real heap slot and tags the game's memory.
+bool begin_record(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real) {
+    HeapData* h = memory_view_heap(game);
+    if (!h || !records_ready()) return false;
+    const uint32_t r = record_for(game);
+    if (r == UINT32_MAX) return false;
+    const uint64_t idx = (game - h->cpuStart) / h->increment;
+    t_pending.game = game;
+    t_pending.r = r;
+    t_pending.realOk = idx < h->desc.NumDescriptors;
+    t_pending.realSlot.ptr = (SIZE_T)(h->realCpuStart + idx * h->increment);
+    real.ptr = (SIZE_T)(g_recCpu + (uint64_t)r * g_recInc);
+    return true;
+}
+void write_tag(uint64_t game, uint32_t r, uint32_t gen) {
+    uint32_t tag[8] = {kTagMagic, r, gen, kTagMagic ^ r ^ gen ^ 0x9E3779B9u, 0, 0, 0, 0};
+    safe_write(game, tag, sizeof(tag));
+}
+// Reads the tag at game memory `game`: the record, or UINT32_MAX (no tag, or a stale one).
+volatile LONG64 g_tagStats[4];  // tagged, no tag, stale (the slot's record was rewritten since), unreadable
+uint32_t read_tag(uint64_t game, uint32_t* genOut) {
+    uint32_t t[4];
+    if (!safe_read_bytes(t, (const void*)game, sizeof(t))) {
+        InterlockedIncrement64(&g_tagStats[3]);
+        return UINT32_MAX;
+    }
+    if (t[0] != kTagMagic || t[3] != (kTagMagic ^ t[1] ^ t[2] ^ 0x9E3779B9u) || t[1] >= kRecords) {
+        InterlockedIncrement64(&g_tagStats[1]);
+        return UINT32_MAX;
+    }
+    if ((uint32_t)g_recGen[t[1]] != t[2]) {
+        InterlockedIncrement64(&g_tagStats[2]);
+        return UINT32_MAX;
+    }
+    InterlockedIncrement64(&g_tagStats[0]);
+    *genOut = t[2];
+    return t[1];
+}
+void finish_record() {
+    PendingRecord p = t_pending;
+    if (!p.game) return;
+    t_pending.game = 0;
+    const uint32_t gen = (uint32_t)InterlockedIncrement(&g_recGenNext);
+    g_recGen[p.r] = (LONG)gen;
+    D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)p.r * g_recInc)};
+    if (p.realOk) g_pcDevice->CopyDescriptorsSimple(1, p.realSlot, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    write_tag(p.game, p.r, gen);
+}
+// Descriptor copies between heaps with memory copy the bytes (tags included), as the console
+// does; the PC heap slots in range get the records' descriptors.
+bool copy_tagged(uint64_t dest, uint64_t src, UINT count) {
+    HeapData *hd = memory_view_heap(dest), *hs = memory_view_heap(src);
+    if (!hd || !hs || !records_ready()) return false;
+    for (UINT i = 0; i < count; i++) {
+        const uint64_t d = dest + (uint64_t)i * hd->increment, sa = src + (uint64_t)i * hs->increment;
+        uint8_t b[32];
+        if (!safe_read_bytes(b, (const void*)sa, 32)) continue;
+        safe_write(d, b, 32);
+        uint32_t gen, r = read_tag(d, &gen);
+        const uint64_t idx = (d - hd->cpuStart) / hd->increment;
+        if (r != UINT32_MAX && idx < hd->desc.NumDescriptors)
+            g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(hd->realCpuStart + idx * hd->increment)},
+                                              {(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    return true;
+}
+
+bool dest_ok(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real, const char* what, bool record = false) {
+    t_pending.game = 0;
     if (HeapData* big = g_bigViewHeap)
         if (game - big->cpuStart < (uint64_t)big->gameCount * big->increment)
             note_desc_page(g_pageWritten, (game - big->cpuStart) / big->increment);
+    if (record && begin_record(game, real)) return true;
     real = real_cpu_handle(game);
     if (real.ptr == game) {
         // Either a heap Lockhart created without game memory (identity) or a handle outside every
@@ -1428,6 +1598,7 @@ ID3D12Resource* res_real(void* w) {
 // then the full removal report. (Removals so far came from invalid Create*View calls, which
 // cannot return an error; the game only noticed at its next Map, with no trace of the cause.)
 void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r) {
+    finish_record();  // a view made into a record (begin_record): to the real heap, and tagged
     ID3D12Device* dev = g_pcDevice;
     if (!dev || dev->GetDeviceRemovedReason() == S_OK) return;
     static volatile LONG once = 0;
@@ -1457,7 +1628,7 @@ void log_view(const char* what, void* res, const void* desc, size_t descSize, ui
 void WINAPI Device_CreateConstantBufferView(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, uint64_t dest) {
     log_view("#17 CreateConstantBufferView", nullptr, desc, sizeof(*desc), dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
-    if (!dest_ok(dest, h, "CBV")) return;
+    if (!dest_ok(dest, h, "CBV", true)) return;
     D3D12_CONSTANT_BUFFER_VIEW_DESC pc{};
     if (desc) {
         pc = *desc;
@@ -1612,7 +1783,7 @@ void null_uav(ID3D12Device* dev, D3D12_UNORDERED_ACCESS_VIEW_DESC v, D3D12_CPU_D
 void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, uint64_t dest) {
     log_view("#18 CreateShaderResourceView", res, desc, desc ? sizeof(*desc) : 0, dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
-    if (!dest_ok(dest, h, "SRV")) return;
+    if (!dest_ok(dest, h, "SRV", true)) return;
     if (!res && !desc) return;  // nothing to describe; PC would reject it
     D3D12_SHADER_RESOURCE_VIEW_DESC pc;
     const D3D12_SHADER_RESOURCE_VIEW_DESC* use = desc;
@@ -1662,7 +1833,7 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
                                              uint64_t dest) {
     log_view("#19 CreateUnorderedAccessView", res, desc, desc ? sizeof(*desc) : 0, dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
-    if (!dest_ok(dest, h, "UAV")) return;
+    if (!dest_ok(dest, h, "UAV", true)) return;
     if (!res && !desc) return;
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* use = desc;
@@ -1760,6 +1931,7 @@ void WINAPI Device_CopyDescriptorsSimple(void* self, UINT count, uint64_t dest, 
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) <= 20)
         lh::log("device #24 CopyDescriptorsSimple(%u, dest 0x%llx, src 0x%llx, type %u)", count, dest, src, type);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && copy_tagged(dest, src, count)) return;
     D3D12_CPU_DESCRIPTOR_HANDLE d, s;
     if (!dest_ok(dest, d, "copy") || !dest_ok(src, s, "copy (source)")) return;
     data<DeviceData>(self)->real->CopyDescriptorsSimple(count, d, s, pc_heap_type(type));
@@ -1773,6 +1945,18 @@ void WINAPI Device_CopyDescriptors(void* self, UINT nd, const uint64_t* dStarts,
                                    const uint64_t* sStarts, const UINT* sSizes, UINT type) {
     static volatile LONG n = 0;
     if (InterlockedIncrement(&n) <= 20) lh::log("device #23 CopyDescriptors(%u ranges -> %u ranges, type %u)", ns, nd, type);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && dSizes && sSizes && nd && ns) {
+        // One descriptor at a time, source ranges running into destination ranges.
+        UINT di = 0, dk = 0;
+        bool tagged = true;
+        for (UINT si = 0; si < ns && di < nd && tagged; si++)
+            for (UINT sk = 0; sk < sSizes[si] && di < nd && tagged; sk++) {
+                HeapData *hd = memory_view_heap(dStarts[di]), *hs = memory_view_heap(sStarts[si]);
+                tagged = hd && hs && copy_tagged(dStarts[di] + (uint64_t)dk * hd->increment, sStarts[si] + (uint64_t)sk * hs->increment, 1);
+                if (++dk >= dSizes[di]) di++, dk = 0;
+            }
+        if (tagged) return;
+    }
     std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> d(nd), s(ns);
     for (UINT i = 0; i < nd; i++)
         if (!dest_ok(dStarts[i], d[i], "copy")) return;
@@ -1810,7 +1994,7 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         lh::log("device #70 SRV at address 0x%llx (memory: dim %d, %llu bytes; view: format %d, dimension %d)", x->address,
                 (int)rd->Dimension, rd->Width, (int)x->view.Format, (int)x->view.ViewDimension);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
-    if (!x || !dest_ok(dest, h, "SRV (#70)")) return;
+    if (!x || !dest_ok(dest, h, "SRV (#70)", true)) return;
     uint64_t offset = 0;
     ID3D12Resource* r = resource_at(x->address, &offset);
     if (!r) {
@@ -2445,6 +2629,7 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
     auto* tp = new TranslatedPipeline;
     tp->rects = rectGs != nullptr;
     tp->titleRoot = titleRoot;
+    tp->tables = root_tables_of(titleRoot);
     ID3D12RootSignature* root = host_root_signature(data<DeviceData>(self)->real, stages.data(), stages.size(), false, &tp->stages);
     if (!root) {
         delete tp;
@@ -2617,6 +2802,59 @@ HRESULT WINAPI Device_CreatePipelineState(void* self, const D3D12_PIPELINE_STATE
     return S_OK;
 }
 
+// The descriptor tables of a root signature, per root parameter: 0 for other parameters, else
+// kind << 30 | descriptors (kind 1 views, 2 samplers), the descriptors being the end of its last
+// range (ranges appended in order; an unbounded range counts as kUnboundedTable).
+constexpr uint32_t kUnboundedTable = 4096;
+SRWLOCK g_rootTablesLock = SRWLOCK_INIT;
+std::map<void*, std::vector<uint32_t>>* g_rootTables;
+volatile LONG g_unboundedTables = 0;
+std::vector<uint32_t> root_tables(const void* blob, SIZE_T size) {
+    std::vector<uint32_t> out;
+    typedef HRESULT(WINAPI * DeserFn)(const void*, SIZE_T, REFIID, void**);
+    static auto deser = (DeserFn)GetProcAddress(pc_d3d12(), "D3D12CreateVersionedRootSignatureDeserializer");
+    ID3D12VersionedRootSignatureDeserializer* d = nullptr;
+    if (!deser || FAILED(deser(blob, size, __uuidof(ID3D12VersionedRootSignatureDeserializer), (void**)&d))) return out;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* v = nullptr;
+    if (SUCCEEDED(d->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &v)) && v) {
+        const D3D12_ROOT_SIGNATURE_DESC1& r = v->Desc_1_1;
+        out.assign(r.NumParameters, 0);
+        for (UINT i = 0; i < r.NumParameters; i++) {
+            const D3D12_ROOT_PARAMETER1& p = r.pParameters[i];
+            if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+            uint64_t at = 0, end = 0;
+            uint32_t kind = 1;
+            for (UINT k = 0; k < p.DescriptorTable.NumDescriptorRanges; k++) {
+                const D3D12_DESCRIPTOR_RANGE1& g = p.DescriptorTable.pDescriptorRanges[k];
+                if (g.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) kind = 2;
+                if (g.OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND) at = g.OffsetInDescriptorsFromTableStart;
+                uint64_t n = g.NumDescriptors;
+                if (g.NumDescriptors == 0xFFFFFFFFu) {
+                    n = kUnboundedTable;
+                    if (InterlockedIncrement(&g_unboundedTables) <= 4)
+                        lh::log("descriptors: a root signature table range is unbounded - %u descriptors of it are kept", kUnboundedTable);
+                }
+                at += n;
+                end = at > end ? at : end;
+            }
+            if (end > 0x3fffffff) end = 0x3fffffff;
+            out[i] = kind << 30 | (uint32_t)end;
+        }
+    }
+    d->Release();
+    return out;
+}
+std::vector<uint32_t> root_tables_of(void* wrapped) {
+    std::vector<uint32_t> t;
+    AcquireSRWLockShared(&g_rootTablesLock);
+    if (g_rootTables) {
+        auto it = g_rootTables->find(wrapped);
+        if (it != g_rootTables->end()) t = it->second;
+    }
+    ReleaseSRWLockShared(&g_rootTablesLock);
+    return t;
+}
+
 // Log a root signature's layout (what it provides to shaders), via the PC deserializer.
 void describe_root_signature(const void* blob, SIZE_T size) {
     typedef HRESULT(WINAPI * DeserFn)(const void*, SIZE_T, REFIID, void**);
@@ -2776,6 +3014,7 @@ HRESULT WINAPI Device_CreateComputePipelineState(void* self, const D3D12_COMPUTE
         auto* tp = new TranslatedPipeline;
         tp->compute = true;
         tp->titleRoot = (void*)x->pRootSignature;
+        tp->tables = root_tables_of(tp->titleRoot);
         if (ID3D12RootSignature* root = host_root_signature(dev, &st, 1, true, &tp->stages)) {
             tp->hostRoot = root;
             D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
@@ -2900,7 +3139,15 @@ HRESULT WINAPI Device_CreateRootSignature(void* self, UINT, const void* blob, SI
     }
     if (n <= 20) describe_root_signature(blob, size);
     if (FAILED(hr)) return hr;
-    return wrap<UnknownData>("ID3D12RootSignature (Xbox)", g_sigVt, rs, out);
+    std::vector<uint32_t> tables = root_tables(blob, size);
+    hr = wrap<UnknownData>("ID3D12RootSignature (Xbox)", g_sigVt, rs, out);
+    if (SUCCEEDED(hr)) {
+        AcquireSRWLockExclusive(&g_rootTablesLock);
+        if (!g_rootTables) g_rootTables = new std::map<void*, std::vector<uint32_t>>;
+        (*g_rootTables)[*out] = std::move(tables);
+        ReleaseSRWLockExclusive(&g_rootTablesLock);
+    }
+    return hr;
 }
 
 ID3D12Device* create_pc_device() {

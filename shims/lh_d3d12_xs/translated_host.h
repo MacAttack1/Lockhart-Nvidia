@@ -33,7 +33,8 @@ struct TranslatedPipeline {
     ID3D12RootSignature* hostRoot = nullptr;
     void* titleRoot = nullptr;  // the title's (wrapped) root signature: user data comes from its arguments
     bool compute = false;
-    bool rects = false;  // has the rectangle-list geometry stage (draws topology 17 as triangle lists)
+    bool rects = false;
+    std::vector<uint32_t> tables;  // the title root signature's tables (d3d12.cpp root_tables)  // has the rectangle-list geometry stage (draws topology 17 as triangle lists)
     std::vector<StageBinding> stages;
 };
 

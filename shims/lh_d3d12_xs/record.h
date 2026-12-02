@@ -39,7 +39,7 @@ bool recording_on() {
 enum RecCounter {
     kDraws, kDispatches, kMeshes, kClears, kCopies, kBarriers,
     kSkipNoPipeline, kSkipStandIn, kSkipRectangles, kSkipWrongKind, kSkipTopology, kSkipIndexBuffer, kSkipIndirect, kSkipDispatchX,
-    kSkipCopyX, kSkipResolve, kSkipUavClear, kSkipCopyMismatch, kDummyRootView, kTableOutside, kRecCounters
+    kSkipCopyX, kSkipResolve, kSkipUavClear, kSkipCopyMismatch, kDummyRootView, kTableOutside, kMirrored, kTablesMoved, kFoldClash, kRecCounters
 };
 const char* kRecNames[kRecCounters] = {
     "draws", "dispatches", "mesh dispatches", "clears", "copies", "barrier sync points",
@@ -47,7 +47,8 @@ const char* kRecNames[kRecCounters] = {
     "skipped: rectangles with a pipeline lacking the rectangle geometry stage", "skipped: pipeline of the other kind", "skipped: topology PC lacks",
     "skipped: index buffer not found", "skipped: ExecuteIndirect", "skipped: DispatchX", "skipped: CopyTextureRegionX/CopyResourceX",
     "skipped: ResolveSubresource", "skipped: UAV clear (shader-visible CPU handle)", "skipped: CopyResource of unlike resources",
-    "root views read the dummy buffer", "tables outside the bound heaps"};
+    "root views read the dummy buffer", "tables outside the bound heaps",
+    "descriptors copied into the PC heap", "tables moved below the PC heap's end", "moved tables landing on used pages"};
 volatile LONG64 g_rec[kRecCounters];
 void rec(RecCounter c, LONG64 n = 1) { InterlockedAdd64(&g_rec[c], n); }
 void record_report(LONG64 presents) {
@@ -59,6 +60,8 @@ void record_report(LONG64 presents) {
         if (v) o += snprintf(line + o, sizeof(line) - o, " %s %lld;", kRecNames[i], (long long)v);
     }
     lh::log("%s", line);
+    lh::log("record: descriptor tags read - found %lld, none %lld, stale %lld, unreadable %lld; records %ld", (long long)g_tagStats[0],
+            (long long)g_tagStats[1], (long long)g_tagStats[2], (long long)g_tagStats[3], (long)g_recCount);
     if (HeapData* big = g_bigViewHeap)
         lh::log("record: game view heap (%u descriptors, PC heap %u; pages of 4096) - written: %s | tables in: %s", big->gameCount,
                 big->desc.NumDescriptors, page_ranges(g_pageWritten).c_str(), page_ranges(g_pageTabled).c_str());
@@ -325,14 +328,80 @@ uint32_t table_offset(ListState* s, uint64_t handle) {
     }
     return 0;
 }
+// ---- descriptor tables into the game's heap memory (d3d12.cpp begin_record) ----------------
+// The game fills the tables' descriptors by copying tagged bytes; each table a draw reads gets
+// its descriptors copied from their records into the PC heap. The game's heap is larger than
+// PC allows (1,245,184 descriptors; 1,000,000 on PC, the last of them the shaders' null slot).
+// From the recorded runs: the game writes views only into descriptors 0..12287, and its tables
+// point into 360,448..1,245,183, so 12,288..360,447 is never used. A table that would run past
+// the PC heap is moved down by kFoldShift into that unused range (bases from 995,904 land in
+// 95,904..345,184 plus the table), and the shaders are given the moved offset. Collisions with
+// what the game uses there are counted (kFoldClash) - none expected from those runs.
+constexpr uint64_t kFoldShift = 900000;
+uint64_t* made_of(HeapData* h) {
+    uint64_t* m = h->made;
+    if (m) return m;
+    m = (uint64_t*)VirtualAlloc(nullptr, (SIZE_T)h->desc.NumDescriptors * 8, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!m) return nullptr;
+    if (InterlockedCompareExchangePointer((void* volatile*)&h->made, m, nullptr) != nullptr) {
+        VirtualFree(m, 0, MEM_RELEASE);
+        m = h->made;
+    }
+    return m;
+}
+void mirror_table(HeapData* h, uint64_t base, uint64_t pcBase, uint32_t count) {
+    uint64_t* made = made_of(h);
+    if (!made) return;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint64_t g = base + i, p = pcBase + i;
+        if (g >= h->gameCount || p + 1 >= h->desc.NumDescriptors) break;
+        uint32_t gen = 0;
+        const uint32_t r = read_tag(h->cpuStart + g * h->increment, &gen);
+        if (r == UINT32_MAX) continue;  // nothing tagged there (counted by read_tag)
+        const uint64_t key = (uint64_t)gen << 32 | r;
+        if (made[p] == key) continue;
+        g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(h->realCpuStart + p * h->increment)},
+                                          {(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        made[p] = key;
+        rec(kMirrored);
+    }
+}
+// The user-data value of a descriptor table: its byte offset in the bound heap (VIctory).
+uint32_t table_value(ListState* s, const TranslatedPipeline* tp, uint32_t slot, uint64_t handle) {
+    const uint32_t info = slot < tp->tables.size() ? tp->tables[slot] : 0;
+    HeapData* h = s->viewHeap;
+    if ((info >> 30) == 1 && h && h->memory && h->gpuStart && records_ready() &&
+        handle - h->gpuStart < (uint64_t)h->gameCount * h->increment) {
+        const uint64_t base = (handle - h->gpuStart) / h->increment;
+        const uint32_t count = info & 0x3fffffff;
+        note_desc_page(g_pageTabled, base);
+        const uint64_t limit = h->desc.NumDescriptors - 1;  // the null slot
+        uint64_t pcBase = base;
+        if (base + count > limit) {
+            pcBase = base >= kFoldShift ? base - kFoldShift : 0;
+            rec(kTablesMoved);
+            // What the game itself uses in the range moved into (written pages, tabled pages).
+            for (uint64_t pg = pcBase / kDescPage; pg <= (pcBase + count) / kDescPage && pg < kDescPages; pg++)
+                if (g_pageWritten[pg] || g_pageTabled[pg]) {
+                    rec(kFoldClash);
+                    break;
+                }
+        }
+        if (pcBase + count > limit) rec(kTableOutside);
+        mirror_table(h, base, pcBase, count);
+        return (uint32_t)(pcBase * h->increment);
+    }
+    return table_offset(s, handle);
+}
+
 // VIctory draw.rs user_value / host_word, for what Lockhart can give today.
-uint32_t user_word(ListState* s, const RootArgs& a, const lh::vsh::UserData& u) {
+uint32_t user_word(ListState* s, const TranslatedPipeline* tp, const RootArgs& a, const lh::vsh::UserData& u) {
     using namespace lh::vsh;
     const uint32_t slot = u.slot < 64 ? u.slot : 63;
     switch (u.root) {
         case Constants: return u.dword < 64 ? a.constants[slot][u.dword] : 0;
         case Descriptor: return (uint32_t)(a.views[slot] >> (u.dword ? 32 : 0));
-        case Table: return table_offset(s, a.tables[slot]);
+        case Table: return table_value(s, tp, slot, a.tables[slot]);
         case ImmediateSampler: case ResourceHeap: case SamplerHeap: return 0;
         default: {
             const uint32_t kind = u.root - OtherBase;
@@ -379,7 +448,7 @@ bool prepare(void* self, bool compute, bool mesh = false) {
             uint32_t ud[64] = {};
             const uint32_t n = b.userDataDwords < 64 ? b.userDataDwords : 64;
             for (const lh::vsh::UserData& u : b.shader->userData)
-                if (u.index < n) ud[u.index] = user_word(s, a, u);
+                if (u.index < n) ud[u.index] = user_word(s, tp, a, u);
             if (compute) L->SetComputeRoot32BitConstants((UINT)b.userDataParam, n, ud, 0);
             else L->SetGraphicsRoot32BitConstants((UINT)b.userDataParam, n, ud, 0);
         }
