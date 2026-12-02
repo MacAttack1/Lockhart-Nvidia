@@ -252,7 +252,27 @@ void* alloc_in_title_range(SIZE_T size, DWORD type, DWORD protect, uint64_t alig
     p[0].Pointer = &req;
     ULONG n = 1;
     if (more) p[n++] = *more;
-    void* v = pVirtualAlloc2(GetCurrentProcess(), nullptr, size, type, protect, p, n);
+    // As low as possible: Windows places a request anywhere in the range (seen: 45 and 53 GB), but
+    // the game packs 4 KB page numbers into 22-bit fields (game+0x4ffd5b4: (address >> 12) &
+    // 0x3fffff), which only hold addresses below 16 GB - the second run asserted there again with
+    // memory at 0xb5d810000. VIctory gets low addresses by searching first-fit from 4 GB. Here the
+    // ceiling is raised step by step: 16 GB, 32 GB, 64 GB, then the range's top.
+    void* v = nullptr;
+    if (lo) {
+        for (unsigned bits = 34; !v && bits < 64; bits++) {
+            const ULONG_PTR top = (1ull << bits) - 1;
+            req.HighestEndingAddress = (void*)(top < hi ? top : hi);
+            v = pVirtualAlloc2(GetCurrentProcess(), nullptr, size, type, protect, p, n);
+            if (top >= hi) break;
+        }
+    } else {
+        v = pVirtualAlloc2(GetCurrentProcess(), nullptr, size, type, protect, p, n);
+    }
+    if (v && (uint64_t)v + size > (1ull << 34) && lo) {
+        static volatile LONG high = 0;
+        if (InterlockedIncrement(&high) <= 8)
+            lh::log("xmem: 0x%zx bytes placed at %p, above 16 GB (no room lower) - the game's 22-bit page tables cannot hold it", size, v);
+    }
     if (!v) {
         static volatile LONG logs = 0;
         if (InterlockedIncrement(&logs) <= 8)
