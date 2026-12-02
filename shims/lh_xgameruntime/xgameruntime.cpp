@@ -14,6 +14,8 @@
 // This is the place to later override specific APIs (device type = Series S, licensing, saves).
 #include "stub_runtime.h"
 
+bool lh_xuser_query(const void* provider, const void* iid, void** out, uint64_t (*realQuery)(uint64_t, uint64_t, uint64_t, uint64_t));
+
 namespace {
 
 typedef uint64_t (*Fn4)(uint64_t, uint64_t, uint64_t, uint64_t);
@@ -78,6 +80,17 @@ LH_EXPORT(lh_QueryApiImpl, "QueryApiImpl")
 extern "C" uint64_t lh_QueryApiImpl(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     static Fn4 f = resolve("QueryApiImpl");
     if (!f) return E_GAMERUNTIME_NOT_INSTALLED;
+    // The user areas are Lockhart's (xuser.cpp): one offline local user, no sign-in window.
+    if (lh_xuser_query((const void*)a, (const void*)b, (void**)c, f)) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 20) {
+            char g1[64], g2[64];
+            guid_text(a, g1, sizeof(g1));
+            guid_text(b, g2, sizeof(g2));
+            lh::log("xgameruntime: QueryApiImpl(%s, %s) -> Lockhart's XUser", g1, g2);
+        }
+        return S_OK;
+    }
     uint64_t r = f(a, b, c, d);
     if (InterlockedIncrement(&g_queryLogs) <= 300) {
         char g1[64], g2[64];
