@@ -30,6 +30,7 @@
 #include "../../common/gameprobe.h"
 #include "../../common/xboxpaths.h"
 #include <intrin.h>
+#include <tlhelp32.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -994,6 +995,71 @@ static void patch_game_imports() {
     lh::log("xmem: %d imports redirected", patched);
 }
 
+// ---- where the game's threads are (diagnostic) -----------------------------------------------
+// The game can sit on one screen for minutes with the same three draws a frame. To see what it
+// waits for, every thread's stack is sampled twice (90 s and 150 s in; LH_THREAD_SAMPLES=0 turns
+// it off): the instruction pointers are captured while the thread is suspended (no logging, no
+// allocation then, so a suspended lock holder cannot block us), and written out afterwards.
+DWORD WINAPI thread_sampler(LPVOID) {
+    const DWORD at[] = {90000, 60000};
+    for (int round = 0; round < 2; round++) {
+        Sleep(at[round]);
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) return 0;
+        struct Sample {
+            DWORD tid;
+            int n;
+            DWORD64 rip[12];
+        };
+        static Sample samples[512];
+        int count = 0;
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        for (BOOL ok = Thread32First(snap, &te); ok && count < 512; ok = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+            HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+            if (!t) continue;
+            if (SuspendThread(t) != (DWORD)-1) {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_FULL;
+                Sample& sm = samples[count];
+                sm.tid = te.th32ThreadID;
+                sm.n = 0;
+                if (GetThreadContext(t, &ctx)) {
+                    for (; sm.n < 12 && ctx.Rip; sm.n++) {
+                        sm.rip[sm.n] = ctx.Rip;
+                        DWORD64 image = 0;
+                        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &image, nullptr);
+                        if (!fe) {
+                            if (!ctx.Rsp || IsBadReadPtr((void*)ctx.Rsp, 8)) break;
+                            ctx.Rip = *(DWORD64*)ctx.Rsp;
+                            ctx.Rsp += 8;
+                        } else {
+                            void* hd = nullptr;
+                            DWORD64 est = 0;
+                            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, fe, &ctx, &hd, &est, nullptr);
+                        }
+                    }
+                    count++;
+                }
+                ResumeThread(t);
+            }
+            CloseHandle(t);
+        }
+        CloseHandle(snap);
+        lh::log("threads: sample %d of 2 - %d threads", round + 1, count);
+        for (int i = 0; i < count; i++) {
+            lh::log("  thread %lu:", samples[i].tid);
+            for (int k = 0; k < samples[i].n; k++) {
+                char where[300];
+                lh::describe_address((void*)samples[i].rip[k], where, sizeof(where));
+                lh::log("    #%02d %s", k, where);
+            }
+        }
+    }
+    return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         // xmem.dll is always loaded by the game, so it hosts process-wide crash reporting.
@@ -1011,6 +1077,9 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
             return FALSE;
         }
         patch_game_imports();
+        char v[8] = {};
+        if (!(GetEnvironmentVariableA("LH_THREAD_SAMPLES", v, sizeof(v)) && v[0] == '0'))
+            if (HANDLE h = CreateThread(nullptr, 0, thread_sampler, nullptr, 0, nullptr)) CloseHandle(h);
     } else if (reason == DLL_PROCESS_DETACH) {
         lh::log("xmem: peak physical memory %llu MB", (unsigned long long)(g_physPeak >> 20));
     }
