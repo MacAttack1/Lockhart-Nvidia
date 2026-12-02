@@ -59,6 +59,9 @@ void record_report(LONG64 presents) {
         if (v) o += snprintf(line + o, sizeof(line) - o, " %s %lld;", kRecNames[i], (long long)v);
     }
     lh::log("%s", line);
+    if (HeapData* big = g_bigViewHeap)
+        lh::log("record: game view heap (%u descriptors, PC heap %u; pages of 4096) - written: %s | tables in: %s", big->gameCount,
+                big->desc.NumDescriptors, page_ranges(g_pageWritten).c_str(), page_ranges(g_pageTabled).c_str());
 }
 
 // ---- shared helpers ------------------------------------------------------------------------
@@ -300,6 +303,9 @@ void WINAPI Rec_OMSetRenderTargets(void* self, UINT n, const D3D12_CPU_DESCRIPTO
 
 // ---- draws and dispatches ---------------------------------------------------------------------
 uint32_t table_offset(ListState* s, uint64_t handle) {
+    if (HeapData* big = g_bigViewHeap)
+        if (big->gpuStart && handle - big->gpuStart < (uint64_t)big->gameCount * big->increment)
+            note_desc_page(g_pageTabled, (handle - big->gpuStart) / big->increment);
     HeapData* heaps[2] = {s->viewHeap, s->samplerHeap};
     for (HeapData* h : heaps) {
         if (!h) continue;

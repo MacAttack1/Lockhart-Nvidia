@@ -1266,10 +1266,38 @@ struct HeapData {
     uint64_t cpuStart;      // CPU handle space the game uses (its own memory, or the real start)
     uint64_t realCpuStart;  // the real heap's CPU handle start
     uint64_t gpuStart;      // real GPU handle start (0 if not shader visible)
-    D3D12_DESCRIPTOR_HEAP_DESC desc;
+    D3D12_DESCRIPTOR_HEAP_DESC desc;  // the real heap's (NumDescriptors may be capped)
     UINT increment;
+    UINT gameCount;  // descriptors the game asked for
 };
 void** g_heapVt;
+// Diagnostic: the game's main view heap is larger than PC allows (1,245,184 descriptors against
+// 1,000,000), so descriptors past the cap are lost. Which parts the game actually uses - pages of
+// 4096 descriptors it writes, and pages its descriptor tables point into - decides how the part
+// past the cap can be folded into the PC heap. Reported with record.h's report.
+constexpr uint64_t kDescPage = 4096;
+constexpr size_t kDescPages = 1024;
+volatile LONG g_pageWritten[kDescPages], g_pageTabled[kDescPages];
+struct HeapData* volatile g_bigViewHeap;
+void note_desc_page(volatile LONG* map, uint64_t index) {
+    if (index / kDescPage < kDescPages && !map[index / kDescPage]) map[index / kDescPage] = 1;
+}
+std::string page_ranges(volatile LONG* map) {
+    std::string r;
+    for (size_t i = 0; i < kDescPages;) {
+        if (!map[i]) {
+            i++;
+            continue;
+        }
+        size_t j = i;
+        while (j + 1 < kDescPages && map[j + 1]) j++;
+        char t[48];
+        snprintf(t, sizeof(t), "%s%zu-%zu", r.empty() ? "" : ", ", i, j);
+        r += t;
+        i = j + 1;
+    }
+    return r.empty() ? "none" : r;
+}
 SRWLOCK g_heapTableLock = SRWLOCK_INIT;
 std::map<uint64_t, HeapData*> g_heapsByCpu;  // keyed by game-visible CPU start
 
@@ -1336,6 +1364,8 @@ HRESULT WINAPI Device_CreateDescriptorHeap(void* self, const XboxHeapDesc* x, RE
     d->real = h;
     d->desc = pc;
     d->increment = dev->GetDescriptorHandleIncrementSize(pc.Type);
+    d->gameCount = x->NumDescriptors;
+    if (pc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && pc.NumDescriptors < x->NumDescriptors) g_bigViewHeap = d;
     d->realCpuStart = h->GetCPUDescriptorHandleForHeapStart().ptr;
     d->gpuStart = (pc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) ? h->GetGPUDescriptorHandleForHeapStart().ptr : 0;
     // Some call sites pass the plain 16-byte PC desc; then the "address/size" fields are whatever
@@ -1358,6 +1388,9 @@ D3D12_DESCRIPTOR_HEAP_TYPE pc_heap_type(UINT t) {
     return t < 4 ? (D3D12_DESCRIPTOR_HEAP_TYPE)t : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 }
 bool dest_ok(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real, const char* what) {
+    if (HeapData* big = g_bigViewHeap)
+        if (game - big->cpuStart < (uint64_t)big->gameCount * big->increment)
+            note_desc_page(g_pageWritten, (game - big->cpuStart) / big->increment);
     real = real_cpu_handle(game);
     if (real.ptr == game) {
         // Either a heap Lockhart created without game memory (identity) or a handle outside every
@@ -2436,14 +2469,30 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
             *f = pc_format(*f);
         }
     }
-    if (rectGs) {  // one more subobject: GS (type 5, D3D12_SHADER_BYTECODE, 8-aligned)
+    if (rectGs) {
+        // The game's stream usually carries an empty GS subobject already (type 5; a second one is
+        // "Duplicate Subobject Type", seen in the first run): fill it in. Otherwise append one
+        // (D3D12_SHADER_BYTECODE, 8-aligned).
+        D3D12_SHADER_BYTECODE gs{rectGs->data(), rectGs->size()};
+        size_t gsAt = SIZE_MAX;
+        for (const StreamSub& sub : subs)
+            if (sub.type == 5) gsAt = sub.payload;
+        if (gsAt != SIZE_MAX) {
+            D3D12_SHADER_BYTECODE old;
+            memcpy(&old, s.data() + gsAt, sizeof(old));
+            if (old.pShaderBytecode && old.BytecodeLength) {  // the game's own GS: not ours to replace
+                delete tp;
+                return E_NOTIMPL;
+            }
+            memcpy(s.data() + gsAt, &gs, sizeof(gs));
+        } else {
         s.resize((s.size() + 7) & ~(size_t)7);
         const size_t at = s.size();
         s.resize(at + 24, 0);
         const uint32_t gsType = 5;
         memcpy(s.data() + at, &gsType, 4);
-        D3D12_SHADER_BYTECODE gs{rectGs->data(), rectGs->size()};
         memcpy(s.data() + at + 8, &gs, sizeof(gs));
+        }
     }
     ID3D12PipelineState* real = nullptr;
     D3D12_PIPELINE_STATE_STREAM_DESC pd{s.size(), s.data()};
