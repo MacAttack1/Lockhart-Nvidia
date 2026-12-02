@@ -34,7 +34,7 @@ IDxcCompiler3* rect_compiler() {
 #endif
 
 // Compiles the HLSL for shader model 6.<minor>; the DXIL container, or empty with `why` set.
-std::vector<uint8_t> rect_compile(const std::string& hlsl, uint32_t minor, std::string* why) {
+std::vector<uint8_t> rect_compile(const std::string& hlsl, uint32_t minor, std::string* why, const char* stage = "gs") {
     std::vector<uint8_t> out;
 #if LH_HAVE_DXC
     IDxcCompiler3* c = rect_compiler();
@@ -43,7 +43,7 @@ std::vector<uint8_t> rect_compile(const std::string& hlsl, uint32_t minor, std::
         return out;
     }
     wchar_t target[16];
-    swprintf(target, 16, L"gs_6_%u", minor);
+    swprintf(target, 16, L"%hs_6_%u", stage, minor);
     // -Gis: strict IEEE (the corner test compares floats exactly, as rect.rs does).
     LPCWSTR args[] = {L"-E", L"main", L"-T", target, L"-Gis", L"-HV", L"2021", L"-Qstrip_debug", L"-Qstrip_reflect"};
     DxcBuffer src{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
@@ -76,6 +76,7 @@ std::vector<uint8_t> rect_compile(const std::string& hlsl, uint32_t minor, std::
 #else
     (void)hlsl;
     (void)minor;
+    (void)stage;
     *why = "Lockhart was built without dxcapi.h (Windows SDK)";
 #endif
     return out;

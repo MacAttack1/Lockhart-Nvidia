@@ -2977,6 +2977,58 @@ volatile LONG g_psoTotal = 0, g_psoReal = 0, g_psoStandIn = 0;
 // vsh.h, translated_host.h). The title's stream keeps its state; the shaders become the
 // translated DXIL and the root signature the host one built from them.
 // S_OK: *out is the pipeline. Anything else: not translatable here (caller falls back).
+// LH_DEBUG_PS=1: a pixel stage writing magenta to the pipeline's render targets (uint / sint
+// targets get the integer pattern 1, 0, 1, 1), compiled once per target layout; nullptr when off.
+const std::vector<uint8_t>* debug_pixel_stage(const std::vector<StreamSub>& subs, const std::vector<uint8_t>& s) {
+    static const bool on = [] {
+        char v[8] = {};
+        const bool o = GetEnvironmentVariableA("LH_DEBUG_PS", v, sizeof(v)) && v[0] == '1';
+        if (o) lh::log("LH_DEBUG_PS=1: every translated pixel stage writes magenta (diagnostic)");
+        return o;
+    }();
+    if (!on) return nullptr;
+    uint32_t fmts[8] = {}, count = 1;
+    for (const StreamSub& sub : subs)
+        if (sub.type == 15) {
+            memcpy(fmts, s.data() + sub.payload, 32);
+            memcpy(&count, s.data() + sub.payload + 32, 4);
+        }
+    if (count > 8) count = 8;
+    auto kind = [](uint32_t f) {
+        switch (f) {
+            case 3: case 7: case 12: case 17: case 25: case 30: case 36: case 42: case 50: case 57: case 62: return 'u';
+            case 4: case 8: case 14: case 18: case 32: case 38: case 43: case 52: case 59: case 64: return 'i';
+            default: return 'f';
+        }
+    };
+    std::string key, hlsl = "struct O {";
+    for (uint32_t i = 0; i < count; i++) {
+        const char k = kind(fmts[i]);
+        key += k;
+        hlsl += std::string(k == 'u' ? " uint4" : k == 'i' ? " int4" : " float4") + " t" + std::to_string(i) + " : SV_Target" +
+                std::to_string(i) + ";";
+    }
+    hlsl += " }; O main() { O o;";
+    for (uint32_t i = 0; i < count; i++) {
+        const char k = key[i];
+        hlsl += " o.t" + std::to_string(i) + (k == 'f' ? " = float4(1, 0, 1, 1);" : k == 'u' ? " = uint4(1, 0, 1, 1);" : " = int4(1, 0, 1, 1);");
+    }
+    hlsl += " return o; }";
+    if (!count) hlsl = "void main() {}";
+    static std::map<std::string, std::vector<uint8_t>> cache;
+    AcquireSRWLockExclusive(&g_rectLock);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        std::string why;
+        std::vector<uint8_t> dxil = rect_compile(hlsl, 0, &why, "ps");
+        if (dxil.empty()) lh::log("LH_DEBUG_PS: compiling the magenta stage failed: %s", why.c_str());
+        it = cache.emplace(key, std::move(dxil)).first;
+    }
+    const std::vector<uint8_t>* r = it->second.empty() ? nullptr : &it->second;
+    ReleaseSRWLockExclusive(&g_rectLock);
+    return r;
+}
+
 HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, bool verbose, void** out) {
     std::vector<uint8_t> s(desc->SizeInBytes);
     memcpy(s.data(), desc->pPipelineStateSubobjectStream, desc->SizeInBytes);
@@ -3064,6 +3116,16 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
         D3D12_SHADER_BYTECODE bc{stages[i].shader->dxil.data(), stages[i].shader->dxil.size()};
         memcpy(s.data() + codeAt[i], &bc, sizeof(bc));
     }
+    // Diagnostic (LH_DEBUG_PS=1): every translated pixel stage replaced by one that writes magenta
+    // to each render target. Splits a black screen in two: magenta shapes mean draws reach the
+    // targets and the screen (so the game's shaders get wrong inputs - textures, views,
+    // constants); still black means the draws themselves don't land.
+    for (size_t i = 0; i < stages.size(); i++)
+        if (stages[i].visibility == D3D12_SHADER_VISIBILITY_PIXEL)
+            if (const std::vector<uint8_t>* dbg = debug_pixel_stage(subs, s)) {
+                D3D12_SHADER_BYTECODE bc{dbg->data(), dbg->size()};
+                memcpy(s.data() + codeAt[i], &bc, sizeof(bc));
+            }
     // Xbox-only pipeline flags are invalid on PC.
     for (const StreamSub& sub : subs)
         if (sub.type == 20) memset(s.data() + sub.payload, 0, 4);
