@@ -1161,6 +1161,125 @@ D3D12_RESOURCE_DESC* WINAPI Resource_GetDesc(D3D12_RESOURCE_DESC* ret, void* sel
 }
 uint64_t WINAPI Resource_GetGPUVirtualAddress(void* self) { return res_of(self)->xboxAddress; }
 
+// ---- buffers in the game's private memory, in place ------------------------------------------
+// Most of the game's placed resources lie in ordinary private memory (XMemAlloc / XMemVirtualAlloc,
+// not physical pages), which no section heap covers: they got separate GPU memory the game's
+// writes never reach. A buffer there can be the game's own bytes: D3D12 opens a heap on memory
+// the process already has, and a buffer placed in it is read and written by the GPU directly
+// (over PCIe). VIctory inplace.rs, measured: OpenExistingHeapFromAddress1 (ID3D12Device13) takes
+// any committed part of an allocation whose pages share one protection; OpenExistingHeapFromAddress
+// only a whole allocation by its base; the heap is 64 KB aligned and cross-adapter shared, so the
+// buffer needs ALLOW_CROSS_ADAPTER; opening locks the pages in RAM; while open, the game cannot
+// decommit, free or protect those pages (error 87 - xmem logs such failures). Textures need the
+// console's tiling undone first: not in place.
+struct PrivateHeap {
+    ID3D12Heap* heap;
+    uint64_t size;
+};
+SRWLOCK g_privLock = SRWLOCK_INIT;
+std::map<uint64_t, PrivateHeap>* g_privHeaps;  // by start address
+volatile LONG64 g_inPlaceBytes = 0;
+volatile LONG g_inPlaceBuffers = 0, g_inPlaceRefused = 0;
+uint64_t in_place_limit() {
+    static uint64_t mb = [] {
+        char v[16] = {};
+        uint64_t m = 4096;
+        if (GetEnvironmentVariableA("LH_INPLACE_MB", v, sizeof(v))) m = strtoull(v, nullptr, 10);
+        lh::log("in place: up to %llu MB of the game's private memory opened for GPU buffers (LH_INPLACE_MB)", (unsigned long long)m);
+        return m;
+    }();
+    return mb << 20;
+}
+ID3D12Resource* place_in_private(ID3D12Device* dev, uint64_t address, D3D12_RESOURCE_DESC pc, const char** why) {
+    const uint64_t size = (pc.Width + 0xFFFF) & ~0xFFFFull;
+    if (address & 0xFFFF) {
+        *why = "the address is not 64 KB aligned";
+        return nullptr;
+    }
+    MEMORY_BASIC_INFORMATION mb{};
+    if (!VirtualQuery((void*)address, &mb, sizeof(mb)) || mb.State != MEM_COMMIT || mb.Type != MEM_PRIVATE ||
+        (mb.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || (uint64_t)mb.BaseAddress + mb.RegionSize < address + size) {
+        *why = "the memory is not private memory committed alike through the buffer's 64 KB pages";
+        return nullptr;
+    }
+    if ((uint64_t)g_inPlaceBytes + size > in_place_limit()) {
+        *why = "the in-place limit (LH_INPLACE_MB) is reached";
+        return nullptr;
+    }
+    ID3D12Heap* heap = nullptr;
+    uint64_t heapStart = 0;
+    AcquireSRWLockExclusive(&g_privLock);
+    if (!g_privHeaps) g_privHeaps = new std::map<uint64_t, PrivateHeap>;
+    auto it = g_privHeaps->upper_bound(address);
+    if (it != g_privHeaps->begin()) {
+        --it;
+        if (address - it->first + size <= it->second.size && address >= it->first) {
+            heap = it->second.heap;
+            heapStart = it->first;
+        }
+    }
+    if (!heap) {
+        HRESULT hr = E_NOINTERFACE;
+#ifdef __ID3D12Device13_INTERFACE_DEFINED__
+        ID3D12Device13* d13 = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device13), (void**)&d13))) {
+            hr = d13->OpenExistingHeapFromAddress1((void*)address, (SIZE_T)size, __uuidof(ID3D12Heap), (void**)&heap);
+            d13->Release();
+            heapStart = address;
+        }
+#endif
+        if (!heap && (uint64_t)mb.AllocationBase == address) {
+            // The whole allocation, by its base (every page of it must be committed alike).
+            MEMORY_BASIC_INFORMATION all{};
+            uint64_t end = address;
+            while (VirtualQuery((void*)end, &all, sizeof(all)) && all.AllocationBase == mb.AllocationBase) {
+                if (all.State != MEM_COMMIT || all.Protect != mb.Protect) break;
+                end = (uint64_t)all.BaseAddress + all.RegionSize;
+            }
+            ID3D12Device3* d3 = nullptr;
+            if (end >= address + size && SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device3), (void**)&d3))) {
+                hr = d3->OpenExistingHeapFromAddress((void*)address, __uuidof(ID3D12Heap), (void**)&heap);
+                d3->Release();
+                heapStart = address;
+                if (heap) {
+                    D3D12_HEAP_DESC hd = heap->GetDesc();
+                    (*g_privHeaps)[address] = PrivateHeap{heap, hd.SizeInBytes};
+                    InterlockedAdd64(&g_inPlaceBytes, (LONG64)hd.SizeInBytes);
+                }
+            }
+        } else if (heap) {
+            (*g_privHeaps)[address] = PrivateHeap{heap, size};
+            InterlockedAdd64(&g_inPlaceBytes, (LONG64)size);
+        }
+        static volatile LONG opened = 0;
+        if (InterlockedIncrement(&opened) <= 8 || FAILED(hr))
+            lh::log("in place: heap on game memory 0x%llx (%llu KB) -> 0x%08lX", (unsigned long long)address,
+                    (unsigned long long)(size >> 10), (unsigned long)hr);
+        if (!heap) {
+            ReleaseSRWLockExclusive(&g_privLock);
+            *why = "no heap could be opened on the memory";
+            return nullptr;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_privLock);
+    pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    pc.Alignment = 0;
+    ID3D12Resource* r = nullptr;
+    HRESULT hr = dev->CreatePlacedResource(heap, address - heapStart, &pc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                           __uuidof(ID3D12Resource), (void**)&r);
+    if (FAILED(hr)) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8) lh::log("in place: CreatePlacedResource failed 0x%08lX", (unsigned long)hr);
+        *why = "CreatePlacedResource on the opened memory failed";
+        return nullptr;
+    }
+    LONG k = InterlockedIncrement(&g_inPlaceBuffers);
+    if (k <= 4 || (k & (k - 1)) == 0)
+        lh::log("in place: buffer #%ld at 0x%llx (%llu KB) is the game's memory; %lld MB open", k, (unsigned long long)address,
+                (unsigned long long)(pc.Width >> 10), (long long)(g_inPlaceBytes >> 20));
+    return r;
+}
+
 HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const D3D12_RESOURCE_DESC* desc, UINT state,
                                             const D3D12_CLEAR_VALUE* clear, REFIID, void** out) {
     if (!out || !desc) return E_POINTER;
@@ -1206,6 +1325,15 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
                 lh::log("  -> placed in game memory (section offset 0x%llx, PC GPU address 0x%llx)", offset,
                         r->GetGPUVirtualAddress());
             }
+        }
+    }
+    if (why && pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !section) {
+        const char* why2 = nullptr;
+        r = place_in_private(dev, address, pc, &why2);
+        if (r) why = nullptr;
+        else {
+            LONG k = InterlockedIncrement(&g_inPlaceRefused);
+            if (k <= 12 || (k & (k - 1)) == 0) lh::log("  not in place (%ld so far): %s", k, why2);
         }
     }
     if (why) {

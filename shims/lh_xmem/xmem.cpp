@@ -272,7 +272,10 @@ extern "C" void WINAPI lh_XMemFreeDefault(void* p, ULONGLONG) {
     {
         Lock l;
         if (g_bigAllocs.erase(p)) {
-            realVirtualFree(p, 0, MEM_RELEASE);
+            if (!realVirtualFree(p, 0, MEM_RELEASE)) {
+                static volatile LONG n = 0;  // memory a GPU heap is open on (d3d12_xs buffers in place)
+                if (InterlockedIncrement(&n) <= 12) lh::log("xmem: XMemFreeDefault(%p) failed, error %lu", p, GetLastError());
+            }
             return;
         }
     }
@@ -741,7 +744,16 @@ static BOOL WINAPI hook_VirtualFree(LPVOID addr, SIZE_T size, DWORD type) {
             }
         }
     }
-    return realVirtualFree(addr, size, type);
+    BOOL ok = realVirtualFree(addr, size, type);
+    if (!ok) {
+        // d3d12_xs opens GPU heaps on some of the game's private memory (buffers in place); while
+        // such a heap stands its pages cannot be freed (error 87). Logged so it is seen if it happens.
+        DWORD e = GetLastError();
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 12) lh::log("xmem: VirtualFree(%p, 0x%zx, 0x%lx) failed, error %lu", addr, size, type, e);
+        SetLastError(e);
+    }
+    return ok;
 }
 
 // The game loads the GDK runtime itself (game+0x55e2a52): LoadLibraryExW("xgameruntime.dll", 0, flags).
