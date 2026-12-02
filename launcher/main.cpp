@@ -251,6 +251,21 @@ static int install(const std::wstring& game) {
         }
         copied++;
     }
+    {
+        // The dump's own Bink player runs as is (shims/lh_bink loads it under this name and
+        // points the game's Bink imports at it).
+        std::wstring orig = join(backup, L"Bink2Scarlett.dll"), to = join(game, L"Bink2Scarlett_xbox.dll");
+        if (exists(orig)) {
+            if (CopyFileW(orig.c_str(), to.c_str(), FALSE)) {
+                wprintf(L"  copied the dump's Bink2Scarlett.dll -> Bink2Scarlett_xbox.dll (movies)\n");
+                copied++;
+            } else {
+                wprintf(L"  !! could not copy the dump's Bink2Scarlett.dll (error %lu) - no movies\n", GetLastError());
+            }
+        } else {
+            wprintf(L"  note     _xbox_originals\\Bink2Scarlett.dll not found - no movies\n");
+        }
+    }
     for (auto dll : kExtraDlls) {
         std::wstring from = join(src, dll), to = join(game, dll);
         if (!exists(from)) { wprintf(L"  !! %s not built (expected in %s)\n", dll, src.c_str()); return 1; }

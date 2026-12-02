@@ -28,11 +28,11 @@ Status (see the import map for every function):
 |---|---|---|
 | Memory | `xmem.dll` | ✅ 12/12 — physical pages, aliasing, 64 KB / 2 MB pages, game allocator hooks |
 | Online | `libHttpClient.GDK.dll` | ✅ 38/38 — offline mode, requests fail cleanly with "no network" |
-| Input | `GameInput.dll` | ✅ forwards to PC GameInput |
+| Input | `GameInput.dll` | ✅ own GameInput: XInput pads plus a keyboard pad (Enter/Space A, Backspace B, Esc Start, Tab View, arrows d-pad, WASD / IJKL sticks, Q/E shoulders, Z/C triggers) |
 | Upscaling | `amd_fidelityfx_loader_xbox.dll` | ✅ reports "no upscaler" (documented ffx-api result) |
 | Graphics | `d3d12_xs.dll` | 🟡 entry points done; the device is a probe that logs what the game needs |
 | Storage | `XCRDAPI.dll` | 🟡 factory is a probe |
-| Video | `Bink2Scarlett.dll` | 🟡 soft stubs (no video) |
+| Video | `Bink2Scarlett.dll` | 🟡 the dump's own Bink player (stubs if it cannot load) |
 | Audio | `AcpHal.dll`, `xapu.dll`, `chad.dll` | ❌ next — required at startup |
 | Textures | `xg_xs.dll` | ❌ needed once textures are created |
 | Ray tracing | `XboxBvhBuilder.dll` | ❌ will be a no-op on the laptop profile |
