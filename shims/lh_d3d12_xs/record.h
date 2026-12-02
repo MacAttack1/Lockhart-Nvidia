@@ -366,6 +366,7 @@ void mirror_table(HeapData* h, uint64_t base, uint64_t pcBase, uint32_t count) {
         if (made[p] == key) continue;
         g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(h->realCpuStart + p * h->increment)},
                                           {(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        host_tables_set(p, g_recStride[r], g_recAddr[r]);
         made[p] = key;
         rec(kMirrored);
     }
@@ -412,7 +413,19 @@ uint32_t user_word(ListState* s, const TranslatedPipeline* tp, const RootArgs& a
             if (kind == kUserRootAddress) return (uint32_t)a.views[slot];
             if (kind == kUserRootAddress + 1) return (uint32_t)(a.views[slot] >> 32);
             if (kind == kUserPixelMask) return 0xF;
-            return 0;  // memory base, view addresses, bias, dispatch threads: not given yet
+            if (kind == kUserViewAddress || kind == kUserViewAddress + 1) {
+                // The game address of the buffer view at descriptor `dword` of table `slot`.
+                HeapData* h = s->viewHeap;
+                const uint64_t handle = a.tables[slot];
+                if (h && h->memory && h->gpuStart && handle - h->gpuStart < (uint64_t)h->gameCount * h->increment) {
+                    const uint64_t g = (handle - h->gpuStart) / h->increment + u.dword;
+                    uint32_t gen = 0;
+                    const uint32_t r = g < h->gameCount ? read_tag(h->cpuStart + g * h->increment, &gen) : UINT32_MAX;
+                    if (r != UINT32_MAX) return (uint32_t)(g_recAddr[r] >> (kind == kUserViewAddress ? 0 : 32));
+                }
+                return 0;
+            }
+            return 0;  // memory base, bias, dispatch threads: not given yet
         }
     }
 }
@@ -458,7 +471,18 @@ bool prepare(void* self, bool compute, bool mesh = false) {
         }
         for (const StageBinding::View& v : b.views) {
             uint64_t va = 0;
-            if (!is_host_view(v.slot, v.kind == 2) && v.slot < 64) va = pc_gpu_address(a.views[v.slot]);
+            if (is_host_view(v.slot, v.kind == 2)) {
+                // The host's tables (d3d12.cpp host_tables_ready); the memory directory (t254) reads
+                // the zero dummy - "no copy" for every page - and UAVs write the scratch dummy.
+                if (v.kind == 1 && (v.slot == lh::vsh::kSlotStrides || v.slot == lh::vsh::kSlotTableStrides) && host_tables_ready())
+                    va = g_strideBuf->GetGPUVirtualAddress();
+                else if (v.kind == 1 && v.slot == lh::vsh::kSlotViewAddresses && host_tables_ready())
+                    va = g_addrBuf->GetGPUVirtualAddress();
+                else
+                    va = dummy_address(v.kind == 2);
+            } else if (v.slot < 64) {
+                va = pc_gpu_address(a.views[v.slot]);
+            }
             if (!va) {
                 va = dummy_address(v.kind == 2);
                 rec(kDummyRootView);

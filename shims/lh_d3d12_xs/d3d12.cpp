@@ -1596,8 +1596,84 @@ struct PendingRecord {
     uint32_t r;
     D3D12_CPU_DESCRIPTOR_HANDLE realSlot;
     bool realOk;
+    uint32_t stride;   // the view's SLOT_STRIDES word (pending_view_info)
+    uint64_t address;  // the game address the view starts at
 };
 thread_local PendingRecord t_pending;
+uint32_t g_recStride[kRecords];
+uint64_t g_recAddr[kRecords];
+
+// ---- the translated shaders' host tables (VIctory victory-shader emit/shader.rs) -----------
+// The console's buffer descriptor holds the element stride and the buffer's address; the
+// translated code does not, and reads them from two root SRVs the host provides, indexed by
+// view heap slot:
+//   * SLOT_STRIDES (t255) / SLOT_TABLE_STRIDES (t252): 2^21 dwords, the buffer view's bytes per
+//     element (structured stride, 1 for raw, the format's size for typed) | VIEW_INTEGER (bit 31)
+//     | VIEW_SIGNED (bit 30) for typed integer formats; 0: none. Read as zero, every element
+//     index lands on element 0 - the console's vertex fetches are such reads.
+//   * SLOT_VIEW_ADDRESSES (t250): u64 slot count, then the game address of each slot's buffer view.
+// Kept in CPU-written upload memory; every submission is waited for, so writes never race the GPU.
+constexpr uint32_t kStrideSlots = 1u << 21;
+ID3D12Resource *g_strideBuf, *g_addrBuf;
+uint32_t* g_strideMap;
+uint64_t* g_addrMap;
+uint64_t g_addrSlots;
+bool host_tables_ready() {
+    static bool ok = [] {
+        if (!g_pcDevice) return false;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Height = 1;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.SampleDesc.Count = 1;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.Width = (uint64_t)kStrideSlots * 4;
+        HRESULT a = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        __uuidof(ID3D12Resource), (void**)&g_strideBuf);
+        g_addrSlots = kStrideSlots;
+        d.Width = (g_addrSlots + 1) * 8;
+        HRESULT b = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        __uuidof(ID3D12Resource), (void**)&g_addrBuf);
+        D3D12_RANGE none{0, 0};
+        if (SUCCEEDED(a)) g_strideBuf->Map(0, &none, (void**)&g_strideMap);
+        if (SUCCEEDED(b)) g_addrBuf->Map(0, &none, (void**)&g_addrMap);
+        if (g_strideMap) memset(g_strideMap, 0, (size_t)kStrideSlots * 4);
+        if (g_addrMap) {
+            memset(g_addrMap, 0, (size_t)(g_addrSlots + 1) * 8);
+            g_addrMap[0] = g_addrSlots;
+        }
+        lh::log("host tables: strides -> 0x%08lX, view addresses -> 0x%08lX", (unsigned long)a, (unsigned long)b);
+        return g_strideMap && g_addrMap;
+    }();
+    return ok;
+}
+void host_tables_set(uint64_t slot, uint32_t stride, uint64_t address) {
+    if (!host_tables_ready()) return;
+    if (slot < kStrideSlots) g_strideMap[slot] = stride;
+    if (slot < g_addrSlots) g_addrMap[1 + slot] = address;
+}
+// The SLOT_STRIDES word of a buffer view (VIctory descriptor/host.rs view_stride_and_kind).
+UINT buffer_format_bytes(UINT f);
+uint32_t stride_word(UINT format, UINT structStride, bool raw) {
+    if (structStride) return structStride;
+    if (raw) return 1;
+    uint32_t kind = 0;
+    switch (format) {
+        case 3: case 7: case 12: case 17: case 25: case 30: case 36: case 42: case 50: case 57: case 62: kind = 1u << 31; break;
+        case 4: case 8: case 14: case 18: case 32: case 38: case 43: case 52: case 59: case 64: kind = (1u << 31) | (1u << 30); break;
+        default: break;
+    }
+    return buffer_format_bytes(format) | kind;
+}
+// For the view being made into a record: its stride word and game address (buffer views).
+void pending_view_info(uint32_t stride, uint64_t address) {
+    if (!t_pending.game) return;
+    t_pending.stride = stride;
+    t_pending.address = address;
+}
 
 bool records_ready() {
     static bool ok = [] {
@@ -1654,6 +1730,8 @@ bool begin_record(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real) {
     const uint64_t idx = (game - h->cpuStart) / h->increment;
     t_pending.game = game;
     t_pending.r = r;
+    t_pending.stride = 0;
+    t_pending.address = 0;
     t_pending.realOk = idx < h->desc.NumDescriptors;
     t_pending.realSlot.ptr = (SIZE_T)(h->realCpuStart + idx * h->increment);
     real.ptr = (SIZE_T)(g_recCpu + (uint64_t)r * g_recInc);
@@ -1697,8 +1775,14 @@ void finish_record() {
     t_pending.game = 0;
     const uint32_t gen = (uint32_t)InterlockedIncrement(&g_recGenNext);
     g_recGen[p.r] = (LONG)gen;
+    g_recStride[p.r] = p.stride;
+    g_recAddr[p.r] = p.address;
     D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)p.r * g_recInc)};
-    if (p.realOk) g_pcDevice->CopyDescriptorsSimple(1, p.realSlot, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (p.realOk) {
+        g_pcDevice->CopyDescriptorsSimple(1, p.realSlot, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (HeapData* h = memory_view_heap(p.game))
+            if (h->gpuStart) host_tables_set((p.realSlot.ptr - h->realCpuStart) / h->increment, p.stride, p.address);
+    }
     write_tag(p.game, p.r, gen);
 }
 // Descriptor copies between heaps with memory copy the bytes (tags included), as the console
@@ -1713,9 +1797,11 @@ bool copy_tagged(uint64_t dest, uint64_t src, UINT count) {
         safe_write(d, b, 32);
         uint32_t gen, r = read_tag(d, &gen);
         const uint64_t idx = (d - hd->cpuStart) / hd->increment;
-        if (r != UINT32_MAX && idx < hd->desc.NumDescriptors)
+        if (r != UINT32_MAX && idx < hd->desc.NumDescriptors) {
             g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(hd->realCpuStart + idx * hd->increment)},
                                               {(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (hd->gpuStart) host_tables_set(idx, g_recStride[r], g_recAddr[r]);
+        }
     }
     return true;
 }
@@ -1824,6 +1910,7 @@ void WINAPI Device_CreateConstantBufferView(void* self, const D3D12_CONSTANT_BUF
     log_view("#17 CreateConstantBufferView", nullptr, desc, sizeof(*desc), dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!dest_ok(dest, h, "CBV", true)) return;
+    if (desc) pending_view_info(0, desc->BufferLocation);
     D3D12_CONSTANT_BUFFER_VIEW_DESC pc{};
     if (desc) {
         pc = *desc;
@@ -1980,6 +2067,13 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!dest_ok(dest, h, "SRV", true)) return;
     if (!res && !desc) return;  // nothing to describe; PC would reject it
+    if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && res && lh::is_probe(res)) {
+        const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+        const UINT f = pc_format((UINT)desc->Format);
+        const UINT bytes = desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride : raw ? 4 : buffer_format_bytes(f);
+        pending_view_info(stride_word(f, desc->Buffer.StructureByteStride, raw),
+                          res_of(res)->xboxAddress + desc->Buffer.FirstElement * bytes);
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC pc;
     const D3D12_SHADER_RESOURCE_VIEW_DESC* use = desc;
     if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
@@ -2038,6 +2132,13 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!dest_ok(dest, h, "UAV", true)) return;
     if (!res && !desc) return;
+    if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && res && lh::is_probe(res)) {
+        const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        const UINT f = pc_format((UINT)desc->Format);
+        const UINT bytes = desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride : raw ? 4 : buffer_format_bytes(f);
+        pending_view_info(stride_word(f, desc->Buffer.StructureByteStride, raw),
+                          res_of(res)->xboxAddress + desc->Buffer.FirstElement * bytes);
+    }
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* use = desc;
     if (desc && res) {
@@ -2210,8 +2311,20 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
                 (int)rd->Dimension, rd->Width, (int)x->view.Format, (int)x->view.ViewDimension);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!x || !dest_ok(dest, h, "SRV (#70)", true)) return;
+    if (x->view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        const bool raw = (x->view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+        const UINT f = pc_format((UINT)x->view.Format);
+        const UINT bytes = x->view.Buffer.StructureByteStride ? x->view.Buffer.StructureByteStride : raw ? 4 : buffer_format_bytes(f);
+        pending_view_info(stride_word(f, x->view.Buffer.StructureByteStride, raw), x->address + x->view.Buffer.FirstElement * bytes);
+    }
     uint64_t offset = 0;
     ID3D12Resource* r = resource_at(x->address, &offset);
+    if (!r && x->view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        // Memory in no game resource: a window over the game's private memory, if it is that.
+        const char* why = nullptr;
+        r = window_for(g_pcDevice, x->address, rd ? rd->Width : 1, &offset, &why);
+        if (verbose && r) lh::log("  served by a window over the game's memory (offset 0x%llx)", (unsigned long long)offset);
+    }
     if (!r) {
         if (verbose) lh::log("  address 0x%llx is not inside any known resource - view left empty", x->address);
         return;
