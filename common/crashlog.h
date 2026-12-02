@@ -162,6 +162,45 @@ inline uint64_t read_u64(uint64_t at) {
 // Extra state for crash sites under investigation (game 1.0.2.1 addresses).
 inline void investigate(const CONTEXT& c) {
     const uint64_t game = (uint64_t)GetModuleHandleW(nullptr), rip = c.Rip - game;
+    log("  r10=%016llx r11=%016llx r12=%016llx r13=%016llx", c.R10, c.R11, c.R12, c.R13);
+    log("  r14=%016llx r15=%016llx rip=%016llx", c.R14, c.R15, c.Rip);
+    if (rip == 0x4ffd879) {
+        // Soft assert in the DirectStorage request builder game+0x4ffd520 (fiDeviceDirectStorage):
+        // a read of r14 bytes starts inside a compressed block (entry *rdi, kind bits 26-29) whose
+        // span r8 is larger - the console never reads part of a compressed block. Frames (fixed
+        // by the prologues of the 1.0.2.1 build):
+        //   rsp+0x0d8 ret -> game+0x28c97a9   (B, saved regs at rsp+0x98..0xd0)
+        //   rsp+0x138 ret -> game+0x19421d    (C = game+0x1941b0, rsp_C = rsp+0x140)
+        //   rsp+0x1a8 ret -> game+0x43c4bdd   (D = game+0x43c4850, the texture-level loader)
+        //   C saved D's r12 (object: id at +0) at rsp+0x190 and D's r15 (its 0x38-byte entry in the
+        //   table at game+0x9c3e1d0: +4 low 3 bits = levels, +0x18 u16[4] level offsets in pages,
+        //   +0x20 u16[4] level sizes in pages, +0x28 slices, +0x2a slice pitch) at rsp+0x1a0;
+        //   C's 5th argument (the size) is at rsp+0x1d0.
+        log("  investigating: DirectStorage read of %llu bytes at file offset 0x%llx into %016llx; block at 0x%llx spans %llu bytes",
+            (unsigned long long)c.R14, (unsigned long long)read_u64(c.Rsp + 0x20), (unsigned long long)c.Rcx,
+            (unsigned long long)c.Rsi, (unsigned long long)c.R8);
+        log("  return addresses: +0xd8 game+0x%llx, +0x138 game+0x%llx, +0x1a8 game+0x%llx (expect 28c97a9, 19421d, 43c4bdd)",
+            (unsigned long long)(read_u64(c.Rsp + 0xd8) - game), (unsigned long long)(read_u64(c.Rsp + 0x138) - game),
+            (unsigned long long)(read_u64(c.Rsp + 0x1a8) - game));
+        dump_memory("stack", c.Rsp, 0x200);
+        dump_memory("stack+0x200", c.Rsp + 0x200, 0x100);
+        dump_memory("block entries (rdi-0x20)", c.Rdi - 0x20, 0x60);
+        const uint64_t file = read_u64(c.Rsp + 0x80);  // A's first argument
+        dump_memory("request-builder object (A arg1)", file, 0x40);
+        if (file) {
+            const uint64_t entries = read_u64(file + 0x20);
+            log("  block table %016llx, %llu entries (entry pointer is index %lld)", (unsigned long long)entries,
+                (unsigned long long)(read_u64(file + 0x28) & 0xffffffff),
+                entries ? (long long)((int64_t)(c.Rdi - entries) / 8) : -1ll);
+            dump_memory("block table start", entries, 0x80);
+        }
+        const uint64_t entry = read_u64(c.Rsp + 0x1a0), object = read_u64(c.Rsp + 0x190);
+        if (entry >= game + 0x9c3e1d0 && entry < game + 0x9c3e1d0 + 0x1000 * 0x38)
+            log("  texture entry is table index %llu", (unsigned long long)((entry - game - 0x9c3e1d0) / 0x38));
+        dump_memory("texture entry (D r15)", entry, 0x38);
+        dump_memory("texture object (D r12)", object, 0x20);
+        log("  size argument of C: %llu", (unsigned long long)read_u64(c.Rsp + 0x1d0));
+    }
     if (rip == 0xb5a5f8) {
         // A shader program looked up in an effect's table was null. Show the "rage_bink" effect
         // (global at game+0x9dd6ef0): technique->program map at +0xc68, programs at +0xc78.
