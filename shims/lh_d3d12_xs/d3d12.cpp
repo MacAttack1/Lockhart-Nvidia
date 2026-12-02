@@ -1507,15 +1507,23 @@ void write_tag(uint64_t game, uint32_t r, uint32_t gen) {
     safe_write(game, tag, sizeof(tag));
 }
 // Reads the tag at game memory `game`: the record, or UINT32_MAX (no tag, or a stale one).
-volatile LONG64 g_tagStats[4];  // tagged, no tag, stale (the slot's record was rewritten since), unreadable
+// tagged, no tag (all zero), stale (the slot's record was rewritten since), unreadable,
+// no tag but other bytes (something else wrote the descriptor: samples are logged)
+volatile LONG64 g_tagStats[5];
 uint32_t read_tag(uint64_t game, uint32_t* genOut) {
-    uint32_t t[4];
+    uint32_t t[8];
     if (!safe_read_bytes(t, (const void*)game, sizeof(t))) {
         InterlockedIncrement64(&g_tagStats[3]);
         return UINT32_MAX;
     }
     if (t[0] != kTagMagic || t[3] != (kTagMagic ^ t[1] ^ t[2] ^ 0x9E3779B9u) || t[1] >= kRecords) {
-        InterlockedIncrement64(&g_tagStats[1]);
+        bool zero = true;
+        for (uint32_t w : t) zero &= w == 0;
+        InterlockedIncrement64(&g_tagStats[zero ? 1 : 4]);
+        static volatile LONG shown = 0;
+        if (!zero && InterlockedIncrement(&shown) <= 12)
+            lh::log("descriptors: untagged bytes at 0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x", (unsigned long long)game, t[0],
+                    t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
         return UINT32_MAX;
     }
     if ((uint32_t)g_recGen[t[1]] != t[2]) {

@@ -60,8 +60,9 @@ void record_report(LONG64 presents) {
         if (v) o += snprintf(line + o, sizeof(line) - o, " %s %lld;", kRecNames[i], (long long)v);
     }
     lh::log("%s", line);
-    lh::log("record: descriptor tags read - found %lld, none %lld, stale %lld, unreadable %lld; records %ld", (long long)g_tagStats[0],
-            (long long)g_tagStats[1], (long long)g_tagStats[2], (long long)g_tagStats[3], (long)g_recCount);
+    lh::log("record: descriptor tags read - found %lld, empty (zero) %lld, other bytes %lld, stale %lld, unreadable %lld; records %ld",
+            (long long)g_tagStats[0], (long long)g_tagStats[1], (long long)g_tagStats[4], (long long)g_tagStats[2],
+            (long long)g_tagStats[3], (long)g_recCount);
     if (HeapData* big = g_bigViewHeap)
         lh::log("record: game view heap (%u descriptors, PC heap %u; pages of 4096) - written: %s | tables in: %s", big->gameCount,
                 big->desc.NumDescriptors, page_ranges(g_pageWritten).c_str(), page_ranges(g_pageTabled).c_str());
