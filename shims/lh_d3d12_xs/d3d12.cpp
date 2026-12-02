@@ -117,6 +117,7 @@ void log_last_debug_messages(int count);
 void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r);
 bool safe_read_bytes(void* dst, const void* src, size_t n);
 std::vector<uint32_t> root_tables_of(void* wrappedRootSignature);
+ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, uint64_t* offset, const char** why);
 bool recording_on();                                                         // record.h
 void note_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r);  // record.h
 void record_report(LONG64 presents);                                        // record.h
@@ -1029,13 +1030,14 @@ struct ResourceData {
     bool committed;        // PC-owned memory (Map goes to the real resource)
     void* cpu;             // committed but not CPU-mappable on PC: the memory Map hands out
     int mappable;          // committed: 0 not asked yet, 1 PC can Map it, 2 it cannot (objects start zeroed)
+    uint64_t realOffset;   // buffers in place: where the game's buffer starts inside `real` (a window)
 };
 void** g_resourceVt;
 SRWLOCK g_heapLock = SRWLOCK_INIT;
 
 // Xbox GPU address -> PC GPU address, for every resource created at a game address. The game
 // puts its own (Xbox) addresses into views and commands; these get translated here.
-struct GpuRange { uint64_t size; uint64_t pcGpu; ID3D12Resource* res; };
+struct GpuRange { uint64_t size; uint64_t pcGpu; ID3D12Resource* res; uint64_t realOffset; };
 SRWLOCK g_gpuLock = SRWLOCK_INIT;
 std::map<uint64_t, GpuRange> g_gpuRanges;
 // The PC resource containing an Xbox address, and the offset into it.
@@ -1047,22 +1049,36 @@ ID3D12Resource* resource_at(uint64_t xbox, uint64_t* offset) {
         --it;
         if (xbox - it->first < it->second.size) {
             r = it->second.res;
-            *offset = xbox - it->first;
+            *offset = xbox - it->first + it->second.realOffset;
         }
     }
     ReleaseSRWLockShared(&g_gpuLock);
     return r;
 }
+volatile LONG64 g_windowAddresses = 0;  // pc_gpu_address answers that came from a window
 uint64_t pc_gpu_address(uint64_t xbox) {
     if (!xbox) return 0;
     uint64_t r = 0;
+    bool inResource = false;
     AcquireSRWLockShared(&g_gpuLock);
     auto it = g_gpuRanges.upper_bound(xbox);
     if (it != g_gpuRanges.begin()) {
         --it;
-        if (xbox - it->first < it->second.size && it->second.pcGpu) r = it->second.pcGpu + (xbox - it->first);
+        inResource = xbox - it->first < it->second.size;
+        if (inResource && it->second.pcGpu) r = it->second.pcGpu + (xbox - it->first);
     }
     ReleaseSRWLockShared(&g_gpuLock);
+    if (!r && !inResource && g_pcDevice) {
+        // Not a resource of the game's: on the console any memory is GPU memory (per-frame
+        // constants, for one, are often written straight into a CPU allocation). If it is the
+        // game's private memory, a window over it serves (window_for).
+        uint64_t offset = 0;
+        const char* why = nullptr;
+        if (ID3D12Resource* w = window_for(g_pcDevice, xbox, 1, &offset, &why)) {
+            InterlockedIncrement64(&g_windowAddresses);
+            return w->GetGPUVirtualAddress() + offset;
+        }
+    }
     if (!r) {
         static volatile LONG n = 0;
         if (InterlockedIncrement(&n) <= 20) lh::log("d3d12: GPU address 0x%llx is not inside any known resource", xbox);
@@ -1172,14 +1188,20 @@ uint64_t WINAPI Resource_GetGPUVirtualAddress(void* self) { return res_of(self)-
 // buffer needs ALLOW_CROSS_ADAPTER; opening locks the pages in RAM; while open, the game cannot
 // decommit, free or protect those pages (error 87 - xmem logs such failures). Textures need the
 // console's tiling undone first: not in place.
-struct PrivateHeap {
-    ID3D12Heap* heap;
+// Buffers rarely start on a 64 KB boundary (the game suballocates them) and a placed buffer must,
+// so the GPU buffer is a "window": one buffer over a stretch of the game's memory (up to
+// kWindowMax, 64 KB aligned, inside memory committed alike), shared by every game buffer in it;
+// each game buffer is that window at an offset (ResourceData::realOffset), which views, copies
+// and addresses take into account.
+constexpr uint64_t kWindowMax = 64ull << 20;
+struct Window {
+    ID3D12Resource* buffer;
     uint64_t size;
 };
 SRWLOCK g_privLock = SRWLOCK_INIT;
-std::map<uint64_t, PrivateHeap>* g_privHeaps;  // by start address
+std::map<uint64_t, Window>* g_windows;  // by start address
 volatile LONG64 g_inPlaceBytes = 0;
-volatile LONG g_inPlaceBuffers = 0, g_inPlaceRefused = 0;
+volatile LONG g_inPlaceBuffers = 0, g_inPlaceRefused = 0, g_windowCount = 0;
 uint64_t in_place_limit() {
     static uint64_t mb = [] {
         char v[16] = {};
@@ -1190,94 +1212,92 @@ uint64_t in_place_limit() {
     }();
     return mb << 20;
 }
-ID3D12Resource* place_in_private(ID3D12Device* dev, uint64_t address, D3D12_RESOURCE_DESC pc, const char** why) {
-    const uint64_t size = (pc.Width + 0xFFFF) & ~0xFFFFull;
-    if (address & 0xFFFF) {
-        *why = "the address is not 64 KB aligned";
-        return nullptr;
+// The window holding [address, address + size) and the buffer's offset in it, or nullptr (why set).
+ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, uint64_t* offset, const char** why) {
+    if (!size) size = 1;
+    AcquireSRWLockExclusive(&g_privLock);
+    if (!g_windows) g_windows = new std::map<uint64_t, Window>;
+    auto it = g_windows->upper_bound(address);
+    while (it != g_windows->begin()) {
+        --it;
+        if (address - it->first + size <= it->second.size) {
+            *offset = address - it->first;
+            ID3D12Resource* w = it->second.buffer;
+            ReleaseSRWLockExclusive(&g_privLock);
+            return w;
+        }
+        if (it->first + kWindowMax <= address) break;  // nothing earlier can reach this far
     }
+    ID3D12Resource* w = nullptr;
+    auto fail = [&](const char* reason) {
+        ReleaseSRWLockExclusive(&g_privLock);
+        *why = reason;
+        return (ID3D12Resource*)nullptr;
+    };
     MEMORY_BASIC_INFORMATION mb{};
     if (!VirtualQuery((void*)address, &mb, sizeof(mb)) || mb.State != MEM_COMMIT || mb.Type != MEM_PRIVATE ||
-        (mb.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || (uint64_t)mb.BaseAddress + mb.RegionSize < address + size) {
-        *why = "the memory is not private memory committed alike through the buffer's 64 KB pages";
-        return nullptr;
-    }
-    if ((uint64_t)g_inPlaceBytes + size > in_place_limit()) {
-        *why = "the in-place limit (LH_INPLACE_MB) is reached";
-        return nullptr;
-    }
+        (mb.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return fail("the memory is not committed private memory");
+    const uint64_t regionStart = (uint64_t)mb.BaseAddress, regionEnd = regionStart + mb.RegionSize;
+    uint64_t start = address & ~0xFFFFull;
+    if (start < regionStart) start = (regionStart + 0xFFFF) & ~0xFFFFull;
+    if (start > address) return fail("the memory before it is not committed alike back to a 64 KB boundary");
+    const uint64_t need = (address + size + 0xFFFF) & ~0xFFFFull;
+    if (need > regionEnd) return fail("the memory after it is not committed alike up to a 64 KB boundary");
+    if (need - start > kWindowMax) return fail("the buffer is larger than a window");
+    uint64_t end = (regionEnd & ~0xFFFFull) < start + kWindowMax ? (regionEnd & ~0xFFFFull) : start + kWindowMax;
+    if (end < need) end = need;
+    if ((uint64_t)g_inPlaceBytes + (end - start) > in_place_limit()) return fail("the in-place limit (LH_INPLACE_MB) is reached");
     ID3D12Heap* heap = nullptr;
-    uint64_t heapStart = 0;
-    AcquireSRWLockExclusive(&g_privLock);
-    if (!g_privHeaps) g_privHeaps = new std::map<uint64_t, PrivateHeap>;
-    auto it = g_privHeaps->upper_bound(address);
-    if (it != g_privHeaps->begin()) {
-        --it;
-        if (address - it->first + size <= it->second.size && address >= it->first) {
-            heap = it->second.heap;
-            heapStart = it->first;
-        }
-    }
-    if (!heap) {
-        HRESULT hr = E_NOINTERFACE;
+    HRESULT hr = E_NOINTERFACE;
 #ifdef __ID3D12Device13_INTERFACE_DEFINED__
-        ID3D12Device13* d13 = nullptr;
-        if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device13), (void**)&d13))) {
-            hr = d13->OpenExistingHeapFromAddress1((void*)address, (SIZE_T)size, __uuidof(ID3D12Heap), (void**)&heap);
-            d13->Release();
-            heapStart = address;
-        }
+    ID3D12Device13* d13 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device13), (void**)&d13))) {
+        hr = d13->OpenExistingHeapFromAddress1((void*)start, (SIZE_T)(end - start), __uuidof(ID3D12Heap), (void**)&heap);
+        d13->Release();
+    }
 #endif
-        if (!heap && (uint64_t)mb.AllocationBase == address) {
-            // The whole allocation, by its base (every page of it must be committed alike).
-            MEMORY_BASIC_INFORMATION all{};
-            uint64_t end = address;
-            while (VirtualQuery((void*)end, &all, sizeof(all)) && all.AllocationBase == mb.AllocationBase) {
-                if (all.State != MEM_COMMIT || all.Protect != mb.Protect) break;
-                end = (uint64_t)all.BaseAddress + all.RegionSize;
-            }
-            ID3D12Device3* d3 = nullptr;
-            if (end >= address + size && SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device3), (void**)&d3))) {
-                hr = d3->OpenExistingHeapFromAddress((void*)address, __uuidof(ID3D12Heap), (void**)&heap);
-                d3->Release();
-                heapStart = address;
-                if (heap) {
-                    D3D12_HEAP_DESC hd = heap->GetDesc();
-                    (*g_privHeaps)[address] = PrivateHeap{heap, hd.SizeInBytes};
-                    InterlockedAdd64(&g_inPlaceBytes, (LONG64)hd.SizeInBytes);
-                }
-            }
-        } else if (heap) {
-            (*g_privHeaps)[address] = PrivateHeap{heap, size};
-            InterlockedAdd64(&g_inPlaceBytes, (LONG64)size);
-        }
-        static volatile LONG opened = 0;
-        if (InterlockedIncrement(&opened) <= 8 || FAILED(hr))
-            lh::log("in place: heap on game memory 0x%llx (%llu KB) -> 0x%08lX", (unsigned long long)address,
-                    (unsigned long long)(size >> 10), (unsigned long)hr);
-        if (!heap) {
-            ReleaseSRWLockExclusive(&g_privLock);
-            *why = "no heap could be opened on the memory";
-            return nullptr;
+    if (!heap && (uint64_t)mb.AllocationBase == start) {
+        // Without ID3D12Device13: a whole allocation only, by its base (all of it committed alike).
+        MEMORY_BASIC_INFORMATION all{};
+        uint64_t allEnd = start;
+        while (VirtualQuery((void*)allEnd, &all, sizeof(all)) && all.AllocationBase == mb.AllocationBase && all.State == MEM_COMMIT &&
+               all.Protect == mb.Protect)
+            allEnd = (uint64_t)all.BaseAddress + all.RegionSize;
+        ID3D12Device3* d3 = nullptr;
+        if (allEnd >= need && SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device3), (void**)&d3))) {
+            hr = d3->OpenExistingHeapFromAddress((void*)start, __uuidof(ID3D12Heap), (void**)&heap);
+            d3->Release();
+            if (heap) end = start + heap->GetDesc().SizeInBytes;
         }
     }
-    ReleaseSRWLockExclusive(&g_privLock);
-    pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
-    pc.Alignment = 0;
-    ID3D12Resource* r = nullptr;
-    HRESULT hr = dev->CreatePlacedResource(heap, address - heapStart, &pc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                           __uuidof(ID3D12Resource), (void**)&r);
+    static volatile LONG opened = 0;
+    if (InterlockedIncrement(&opened) <= 6 || !heap)
+        lh::log("in place: heap on game memory 0x%llx (%llu KB) -> 0x%08lX", (unsigned long long)start,
+                (unsigned long long)((end - start) >> 10), (unsigned long)hr);
+    if (!heap) return fail("no heap could be opened on the memory");
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = end - start;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bd.Flags = (D3D12_RESOURCE_FLAGS)(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    hr = dev->CreatePlacedResource(heap, 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void**)&w);
+    heap->Release();  // the placed buffer keeps its heap
     if (FAILED(hr)) {
-        static volatile LONG n = 0;
-        if (InterlockedIncrement(&n) <= 8) lh::log("in place: CreatePlacedResource failed 0x%08lX", (unsigned long)hr);
-        *why = "CreatePlacedResource on the opened memory failed";
-        return nullptr;
+        lh::log("in place: window buffer over 0x%llx (%llu KB) failed 0x%08lX", (unsigned long long)start,
+                (unsigned long long)((end - start) >> 10), (unsigned long)hr);
+        return fail("the window buffer could not be placed");
     }
-    LONG k = InterlockedIncrement(&g_inPlaceBuffers);
-    if (k <= 4 || (k & (k - 1)) == 0)
-        lh::log("in place: buffer #%ld at 0x%llx (%llu KB) is the game's memory; %lld MB open", k, (unsigned long long)address,
-                (unsigned long long)(pc.Width >> 10), (long long)(g_inPlaceBytes >> 20));
-    return r;
+    (*g_windows)[start] = Window{w, end - start};
+    InterlockedAdd64(&g_inPlaceBytes, (LONG64)(end - start));
+    InterlockedIncrement(&g_windowCount);
+    ReleaseSRWLockExclusive(&g_privLock);
+    *offset = address - start;
+    return w;
 }
 
 HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const D3D12_RESOURCE_DESC* desc, UINT state,
@@ -1327,11 +1347,18 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
             }
         }
     }
+    uint64_t realOffset = 0;
     if (why && pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !section) {
         const char* why2 = nullptr;
-        r = place_in_private(dev, address, pc, &why2);
-        if (r) why = nullptr;
-        else {
+        r = window_for(dev, address, desc->Width, &realOffset, &why2);
+        if (r) {
+            r->AddRef();
+            why = nullptr;
+            LONG k = InterlockedIncrement(&g_inPlaceBuffers);
+            if (k <= 4 || (k & (k - 1)) == 0)
+                lh::log("  in place: buffer #%ld is the game's memory (window offset 0x%llx; %ld windows, %lld MB open)", k,
+                        (unsigned long long)realOffset, (long)g_windowCount, (long long)(g_inPlaceBytes >> 20));
+        } else {
             LONG k = InterlockedIncrement(&g_inPlaceRefused);
             if (k <= 12 || (k & (k - 1)) == 0) lh::log("  not in place (%ld so far): %s", k, why2);
         }
@@ -1367,11 +1394,13 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->real = r;
     d->xboxAddress = address;
     d->desc = *desc;
+    d->realOffset = realOffset;
     AcquireSRWLockExclusive(&g_gpuLock);
     // Textures have no PC GPU address (GetGPUVirtualAddress is 0 for them): their range is kept
     // for resource_at, and pc_gpu_address gives 0 inside it.
     g_gpuRanges[address] = GpuRange{desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc->Width : info.SizeInBytes,
-                                    desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? r->GetGPUVirtualAddress() : 0, r};
+                                    desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? r->GetGPUVirtualAddress() + realOffset : 0, r,
+                                    realOffset};
     ReleaseSRWLockExclusive(&g_gpuLock);
     *out = obj;
     return S_OK;
@@ -1729,6 +1758,36 @@ ID3D12Resource* res_real(void* w) {
     }
     return res_of(w)->real;
 }
+// Where a game buffer starts inside its PC resource (buffers in place share a window; else 0).
+uint64_t res_offset(void* w) { return w && lh::is_probe(w) ? res_of(w)->realOffset : 0; }
+// Bytes per element of a buffer view's format (0: not a format a buffer view is made with here).
+UINT buffer_format_bytes(UINT f) {
+    if (f >= 1 && f <= 4) return 16;
+    if (f >= 5 && f <= 8) return 12;
+    if (f >= 9 && f <= 22) return 8;
+    if (f >= 23 && f <= 47) return 4;
+    if (f >= 48 && f <= 59) return 2;
+    if (f >= 60 && f <= 65) return 1;
+    if (f == 85 || f == 86 || f == 115) return 2;
+    if (f >= 87 && f <= 93) return 4;
+    return 0;
+}
+// A buffer view of a game buffer in place: FirstElement moved by the buffer's offset in its
+// window. False when the offset is not a whole number of elements (the view would be wrong).
+template <class First>
+bool shift_buffer_view(First& first, uint64_t offset, UINT stride, bool raw, UINT format) {
+    if (!offset) return true;
+    const UINT bytes = stride ? stride : raw ? 4 : buffer_format_bytes(format);
+    if (!bytes || offset % bytes || (raw && offset % 16)) {
+        static volatile LONG n = 0;
+        if (InterlockedIncrement(&n) <= 8)
+            lh::log("in place: a buffer view's window offset 0x%llx is not a whole number of %u-byte elements - null view",
+                    (unsigned long long)offset, bytes);
+        return false;
+    }
+    first += (First)(offset / bytes);
+    return true;
+}
 #include "present.h"
 // Right after a call that may have removed the device: if it did, say which call and with what,
 // then the full removal report. (Removals so far came from invalid Create*View calls, which
@@ -1949,6 +2008,14 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
         if (use != &pc) { pc = *use; use = &pc; }
         fix_srv_plane(pc);
     }
+    if (rr && use && use->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && res_offset(res)) {
+        if (use != &pc) { pc = *use; use = &pc; }
+        if (!shift_buffer_view(pc.Buffer.FirstElement, res_offset(res), pc.Buffer.StructureByteStride,
+                               (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0, (UINT)pc.Format)) {
+            null_srv(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    }
     if (rr && use && use->ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
         D3D12_RESOURCE_DESC rd = rr->GetDesc();
         if (!view_dimension_fits(rd, (UINT)use->ViewDimension, false)) {
@@ -1978,6 +2045,14 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
         if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
     }
     ID3D12Resource* rr = res_real(res);
+    if (rr && use && use->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && res_offset(res)) {
+        if (use != &pc) { pc = *use; use = &pc; }
+        if (!shift_buffer_view(pc.Buffer.FirstElement, res_offset(res), pc.Buffer.StructureByteStride,
+                               (pc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0, (UINT)pc.Format)) {
+            null_uav(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    }
     if (rr && use) {
         D3D12_RESOURCE_DESC rd = rr->GetDesc();
         if (!view_dimension_fits(rd, (UINT)use->ViewDimension, true)) {
@@ -1996,6 +2071,10 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
             note_view_problem("#19 UAV", "resource lacks ALLOW_UNORDERED_ACCESS", rd);
             return;  // no description to make a typed null from; leave the descriptor as it was
         }
+    }
+    if (use && use->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && res_real(counter) && res_offset(counter)) {
+        if (use != &pc) { pc = *use; use = &pc; }
+        pc.Buffer.CounterOffsetInBytes += res_offset(counter);  // the counter's buffer is a window too
     }
     data<DeviceData>(self)->real->CreateUnorderedAccessView(rr, res_real(counter), use, h);
     check_removed_after("#19 CreateUnorderedAccessView", use, use ? sizeof(*use) : 0, rr);
@@ -2328,7 +2407,7 @@ HRESULT make_committed(void* self, const D3D12_HEAP_PROPERTIES* props, UINT heap
     d->xboxAddress = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? r->GetGPUVirtualAddress() : 0;
     if (d->xboxAddress) {
         AcquireSRWLockExclusive(&g_gpuLock);
-        g_gpuRanges[d->xboxAddress] = GpuRange{rd.Width, d->xboxAddress, r};
+        g_gpuRanges[d->xboxAddress] = GpuRange{rd.Width, d->xboxAddress, r, 0};
         ReleaseSRWLockExclusive(&g_gpuLock);
     }
     *out = obj;

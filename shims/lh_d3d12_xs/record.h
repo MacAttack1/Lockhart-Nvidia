@@ -63,8 +63,9 @@ void record_report(LONG64 presents) {
     lh::log("record: descriptor tags read - found %lld, empty (zero) %lld, other bytes %lld, stale %lld, unreadable %lld; records %ld",
             (long long)g_tagStats[0], (long long)g_tagStats[1], (long long)g_tagStats[4], (long long)g_tagStats[2],
             (long long)g_tagStats[3], (long)g_recCount);
-    lh::log("record: buffers in the game's memory (in place) %ld, %lld MB open; not in place %ld", (long)g_inPlaceBuffers,
-            (long long)(g_inPlaceBytes >> 20), (long)g_inPlaceRefused);
+    lh::log("record: buffers in the game's memory (in place) %ld, not in place %ld; %ld windows, %lld MB open; addresses served by "
+            "windows %lld", (long)g_inPlaceBuffers, (long)g_inPlaceRefused, (long)g_windowCount, (long long)(g_inPlaceBytes >> 20),
+            (long long)g_windowAddresses);
     if (HeapData* big = g_bigViewHeap)
         lh::log("record: game view heap (%u descriptors, PC heap %u; pages of 4096) - written: %s | tables in: %s", big->gameCount,
                 big->desc.NumDescriptors, page_ranges(g_pageWritten).c_str(), page_ranges(g_pageTabled).c_str());
@@ -588,6 +589,8 @@ void WINAPI Rec_CopyBufferRegion(void* self, void* dst, UINT64 dOff, void* src, 
     list_state(self)->copies++;
     ID3D12Resource *d = res_real(dst), *s = res_real(src);
     if (!d || !s || !n) return;
+    dOff += res_offset(dst);  // buffers in place: their window's offset
+    sOff += res_offset(src);
     const UINT64 dw = d->GetDesc().Width, sw = s->GetDesc().Width;
     if (dOff > dw || n > dw - dOff || sOff > sw || n > sw - sOff) return;  // PC rejects out-of-range copies
     rl(self)->CopyBufferRegion(d, dOff, s, sOff, n);
@@ -602,6 +605,15 @@ void WINAPI Rec_CopyTextureRegion(void* self, const D3D12_TEXTURE_COPY_LOCATION*
     d.pResource = res_real(dst->pResource);
     c.pResource = res_real(src->pResource);
     if (!d.pResource || !c.pResource) return;
+    // A footprint in a buffer in place starts at the buffer's offset in its window; PC wants
+    // footprint offsets on 512 bytes.
+    if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += res_offset(dst->pResource);
+    if (c.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) c.PlacedFootprint.Offset += res_offset(src->pResource);
+    if ((d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && d.PlacedFootprint.Offset % 512) ||
+        (c.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && c.PlacedFootprint.Offset % 512)) {
+        rec(kSkipCopyMismatch);
+        return;
+    }
     // Footprints name the texture's format: Xbox-only ones become the PC format it was made with.
     if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
         d.PlacedFootprint.Footprint.Format = (DXGI_FORMAT)pc_format((UINT)d.PlacedFootprint.Footprint.Format);
@@ -622,6 +634,18 @@ void WINAPI Rec_CopyResource(void* self, void* dst, void* src) {
     ID3D12Resource *d = res_real(dst), *c = res_real(src);
     if (!d || !c) return;
     D3D12_RESOURCE_DESC a = d->GetDesc(), b = c->GetDesc();
+    if (a.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && b.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        // Buffers (possibly windows over the game's memory): the game buffers' own extents.
+        const UINT64 n = res_of(dst)->desc.Width < res_of(src)->desc.Width ? res_of(dst)->desc.Width : res_of(src)->desc.Width;
+        const UINT64 dOff = res_offset(dst), sOff = res_offset(src);
+        if (dOff + n > a.Width || sOff + n > b.Width) {
+            rec(kSkipCopyMismatch);
+            return;
+        }
+        rl(self)->CopyBufferRegion(d, dOff, c, sOff, n);
+        rec(kCopies);
+        return;
+    }
     if (a.Dimension != b.Dimension || a.Width != b.Width || a.Height != b.Height || a.DepthOrArraySize != b.DepthOrArraySize ||
         a.MipLevels != b.MipLevels || a.SampleDesc.Count != b.SampleDesc.Count ||
         (a.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && format_family((UINT)a.Format) != format_family((UINT)b.Format))) {
