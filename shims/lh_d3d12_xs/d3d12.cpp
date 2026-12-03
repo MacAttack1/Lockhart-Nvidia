@@ -22,6 +22,7 @@
 #include <dxgi1_4.h>
 #include <algorithm>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -360,6 +361,7 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
 // #34 Signal2X(fence, value, bottom-of-pipe sync, top-of-pipe sync)
 HRESULT WINAPI Queue_Signal2X(void* self, void* fence, UINT64 value, const void*, const void*) { return Queue_Signal(self, fence, value); }
 void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists);
+void run_cbv_copies(void* list);  // record.h
 // #35 ExecuteCommandLists2X(count, lists, token, flags)
 void WINAPI Queue_ExecuteCommandLists2X(void* self, UINT count, void* const* lists, uint64_t, UINT) {
     Queue_ExecuteCommandLists(self, count, lists);
@@ -542,6 +544,8 @@ void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists
     UINT n = count < 64 ? count : 64;
     for (UINT i = 0; i < n; i++) real[i] = (ID3D12CommandList*)real_of(lists[i]);
     QueueData* q = data<QueueData>(self);
+    // The constant buffers the lists' tables name, as the game has them now (record.h).
+    for (UINT i = 0; i < n; i++) run_cbv_copies(lists[i]);
     q->real->ExecuteCommandLists(n, real);
     // With the game's work on the GPU (record.h), its bottom-of-pipe writes below tell it that
     // work is finished - so it must be: wait for the submission first (VIctory waits for every
@@ -1514,6 +1518,8 @@ struct HeapData {
     UINT gameCount;  // descriptors the game asked for
     bool memory;     // CBV/SRV/UAV heap whose CPU handles are memory (the game's, or Lockhart's): tagged
     uint64_t* volatile made;  // shader-visible: the record key each PC slot was last copied from (record.h)
+    uint64_t* volatile cbv;   // shader-visible: per PC slot, [0] ring position + 1 of its constant buffer copy,
+                              // [1] the record key it was made for (record.h)
 };
 void** g_heapVt;
 // Diagnostic: the game's main view heap is larger than PC allows (1,245,184 descriptors against
@@ -1682,10 +1688,12 @@ struct PendingRecord {
     bool realOk;
     uint32_t stride;   // the view's SLOT_STRIDES word (pending_view_info)
     uint64_t address;  // the game address the view starts at
+    uint32_t cbv;      // a constant buffer view: its size in bytes (pending_cbv); 0 otherwise
 };
 thread_local PendingRecord t_pending;
 uint32_t g_recStride[kRecords];
 uint64_t g_recAddr[kRecords];
+uint32_t g_recCbv[kRecords];  // constant buffer views: bytes from g_recAddr (record.h makes them per table)
 
 // ---- the translated shaders' host tables (VIctory victory-shader emit/shader.rs) -----------
 // The console's buffer descriptor holds the element stride and the buffer's address; the
@@ -1758,6 +1766,9 @@ void pending_view_info(uint32_t stride, uint64_t address) {
     t_pending.stride = stride;
     t_pending.address = address;
 }
+void pending_cbv(uint32_t bytes) {
+    if (t_pending.game) t_pending.cbv = bytes;
+}
 
 bool records_ready() {
     static bool ok = [] {
@@ -1816,6 +1827,7 @@ bool begin_record(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real) {
     t_pending.r = r;
     t_pending.stride = 0;
     t_pending.address = 0;
+    t_pending.cbv = 0;
     t_pending.realOk = idx < h->desc.NumDescriptors;
     t_pending.realSlot.ptr = (SIZE_T)(h->realCpuStart + idx * h->increment);
     real.ptr = (SIZE_T)(g_recCpu + (uint64_t)r * g_recInc);
@@ -1861,6 +1873,7 @@ void finish_record() {
     g_recGen[p.r] = (LONG)gen;
     g_recStride[p.r] = p.stride;
     g_recAddr[p.r] = p.address;
+    g_recCbv[p.r] = p.cbv;
     D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)p.r * g_recInc)};
     if (p.realOk) {
         g_pcDevice->CopyDescriptorsSimple(1, p.realSlot, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2015,19 +2028,37 @@ void log_view(const char* what, void* res, const void* desc, size_t descSize, ui
     lh::log("device %s(resource %p, dest 0x%llx) desc %s", what, res, dest, b ? hex : "(null)");
 }
 
+// #17 CreateConstantBufferView(desc, dest). The game makes its constant buffer views itself
+// (inline, as a console V#) unless the device asks for the call (byte 0x18 of the device: see
+// Device creation), so they come here. The console takes a constant buffer anywhere on 16 bytes,
+// PC only on 256 bytes and in multiples of 256 bytes, and most of the game's are its per-draw
+// constants at 16-byte places. So the record remembers the view (address, size: pending_cbv) and
+// record.h makes it afresh wherever a draw's table names it, over a 256-byte aligned copy taken
+// when the list is submitted (VIctory draw.rs `tables`, which does the same). The record's own
+// descriptor (what descriptor copies and directly indexed heaps see) is the view itself where
+// PC allows it - 256-byte aligned, and its size rounded up to 256 still inside the buffer - and a
+// null view otherwise.
 void WINAPI Device_CreateConstantBufferView(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, uint64_t dest) {
     log_view("#17 CreateConstantBufferView", nullptr, desc, sizeof(*desc), dest);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!dest_ok(dest, h, "CBV", true)) return;
-    if (desc) pending_view_info(0, desc->BufferLocation);
     D3D12_CONSTANT_BUFFER_VIEW_DESC pc{};
-    if (desc) {
-        pc = *desc;
-        pc.BufferLocation = pc_gpu_address(desc->BufferLocation);
-        if (!pc.BufferLocation) pc.SizeInBytes = 0;
+    bool direct = false;
+    if (desc && desc->BufferLocation) {
+        pending_view_info(0, desc->BufferLocation);
+        pending_cbv(desc->SizeInBytes < 65536 ? desc->SizeInBytes : 65536);
+        const UINT size = ((desc->SizeInBytes < 65536 ? desc->SizeInBytes : 65536) + 255) & ~255u;
+        uint64_t offset = 0;
+        ID3D12Resource* r = desc->BufferLocation % 256 == 0 && size ? resource_at(desc->BufferLocation, &offset) : nullptr;
+        if (r && r->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && offset % 256 == 0 &&
+            offset + size <= r->GetDesc().Width) {
+            pc.BufferLocation = r->GetGPUVirtualAddress() + offset;
+            pc.SizeInBytes = size;
+            direct = true;
+        }
     }
-    data<DeviceData>(self)->real->CreateConstantBufferView(desc ? &pc : nullptr, h);
-    check_removed_after("#17 CreateConstantBufferView", desc ? &pc : nullptr, sizeof(pc), nullptr);
+    data<DeviceData>(self)->real->CreateConstantBufferView(direct ? &pc : nullptr, h);
+    check_removed_after("#17 CreateConstantBufferView", direct ? &pc : nullptr, sizeof(pc), nullptr);
 }
 // An SRV/UAV description the PC runtime would reject for this resource. D3D12 cannot return an
 // error from Create*View, so an incompatible view dimension makes it REMOVE THE DEVICE
@@ -3985,6 +4016,14 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[80] = (void*)&Device_WaitFrameEventX;
         vt[81] = (void*)&Device_GetFrameStatisticsX;
         void* obj = lh::make_probe_object("ID3D12Device (Xbox)", vt, sizeof(DeviceData));
+        // Byte 0x18 of the console device: non-zero sends the calls the game would otherwise
+        // inline to the device (VIctory device.rs `out_of_line`). The game tests it before making
+        // a constant buffer view: zero, and it writes the console's own buffer descriptor (V#)
+        // into the descriptor (game+0x4d9f5dc, +0x6ddf5, +0x247924f, +0x4da8efd, +0x4e6d12d,
+        // +0x4eecd63: `cmp byte [device+0x18], 0`, then vtable +0x88 = #17 or the V# words
+        // base|stride 16, records = size/16, 0x0002403c). Those reached the tables untagged and
+        // every shader read its constants as zero (the black screen: vertices all at 0).
+        if (obj) ((uint8_t*)obj)[0x18] = 1;
         if (obj) g_pcDevice = data<DeviceData>(obj)->real = create_pc_device();
         return obj;
     }();

@@ -39,6 +39,14 @@ struct ListState {
     void* computeRoot = nullptr;
     RootArgs graphics{}, compute{};
     std::vector<DeferredOp> ops;
+    // record.h: the constant buffers this list's tables name, copied at submission (run_cbv_copies).
+    struct CbvCopy {
+        uint64_t src;  // game address
+        uint64_t pos;  // ring position (absolute) of the copy
+        uint32_t size;
+    };
+    std::vector<CbvCopy> cbvCopies;
+    std::unordered_map<uint64_t, uint64_t> cbvByKey;  // record key -> ring position, this recording
     // AllocateFromCommandAllocatorX blocks (VirtualAlloc), bump-allocated, kept across resets.
     std::vector<std::pair<uint8_t*, size_t>> blocks;
     size_t block = 0, used = 0;
@@ -80,6 +88,8 @@ ListState* list_state(void* self) {
 HRESULT list_reset_common(void* self, void* allocator) {
     ListState* s = list_state(self);
     s->ops.clear();
+    s->cbvCopies.clear();
+    s->cbvByKey.clear();
     s->pipeline = nullptr;
     s->forget_bindings();
     s->block = 0;

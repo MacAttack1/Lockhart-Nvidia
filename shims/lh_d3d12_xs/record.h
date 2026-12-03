@@ -39,7 +39,7 @@ bool recording_on() {
 enum RecCounter {
     kDraws, kDispatches, kMeshes, kClears, kCopies, kBarriers,
     kSkipNoPipeline, kSkipStandIn, kSkipRectangles, kSkipWrongKind, kSkipTopology, kSkipIndexBuffer, kSkipIndirect, kSkipDispatchX,
-    kSkipCopyX, kSkipResolve, kSkipUavClear, kSkipCopyMismatch, kDummyRootView, kTableOutside, kMirrored, kTablesMoved, kFoldClash, kRecCounters
+    kSkipCopyX, kSkipResolve, kSkipUavClear, kSkipCopyMismatch, kDummyRootView, kTableOutside, kMirrored, kTablesMoved, kFoldClash, kCbvMade, kCbvCopied, kCbvUnreadable, kCbvOverrun, kRootCbvUnaligned, kRecCounters
 };
 const char* kRecNames[kRecCounters] = {
     "draws", "dispatches", "mesh dispatches", "clears", "copies", "barrier sync points",
@@ -48,7 +48,10 @@ const char* kRecNames[kRecCounters] = {
     "skipped: index buffer not found", "skipped: ExecuteIndirect", "skipped: DispatchX", "skipped: CopyTextureRegionX/CopyResourceX",
     "skipped: ResolveSubresource", "skipped: UAV clear (shader-visible CPU handle)", "skipped: CopyResource of unlike resources",
     "root views read the dummy buffer", "tables outside the bound heaps",
-    "descriptors copied into the PC heap", "tables moved below the PC heap's end", "moved tables landing on used pages"};
+    "descriptors copied into the PC heap", "tables moved below the PC heap's end", "moved tables landing on used pages",
+    "table constant buffers made over the ring", "table constant buffers copied at submission",
+    "table constant buffers unreadable (zeroed)", "table constant buffers that lost their ring place",
+    "root constant buffers not on 256 bytes (PC asks for 256)"};
 volatile LONG64 g_rec[kRecCounters];
 void rec(RecCounter c, LONG64 n = 1) { InterlockedAdd64(&g_rec[c], n); }
 volatile LONG g_census = 0;  // census(): draws left to describe
@@ -389,7 +392,105 @@ uint64_t* made_of(HeapData* h) {
     }
     return m;
 }
-void mirror_table(HeapData* h, uint64_t base, uint64_t pcBase, uint32_t count) {
+// ---- constant buffers named by tables (VIctory draw.rs `tables`: "Tables holding a constant
+// buffer are made afresh for the draw ... with the constant data copied to upload memory when
+// the list is submitted: the host wants constant buffers 256-byte aligned, the console only 16").
+// A table descriptor whose record is a constant buffer view (d3d12.cpp #17) becomes, in the PC
+// heap, a view of a 256-byte aligned place in an upload ring; the list notes (game address, ring
+// place, size) and run_cbv_copies copies the game's bytes there when the list is submitted, so
+// the GPU reads what the game had written by then, as on the console.
+// The PC heap is shared by every list, as the game's heap is: a table slot named again by a list
+// recorded before the first one was submitted keeps its ring place (same record: same bytes
+// copied by each list at its own submission), rather than pointing the first list elsewhere.
+// The ring is 256 MB; a place is reused only after 256 MB more were taken (some 25+ frames at
+// VIctory's ~9 MB of constants a frame in the city). A copy whose place was taken again in
+// between is counted and logged (kCbvOverrun) - it would be a list kept that long unsubmitted.
+constexpr uint64_t kCbvRing = 256ull << 20;
+ID3D12Resource* g_cbvRing;
+uint8_t* g_cbvRingCpu;
+uint64_t g_cbvRingGpu;
+volatile LONG64 g_cbvNext;   // ring bytes taken so far (positions are absolute; place = position % kCbvRing)
+bool cbv_ring_ready() {
+    static const bool ok = [] {
+        if (!g_pcDevice) return false;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = kCbvRing;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        HRESULT hr = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                         __uuidof(ID3D12Resource), (void**)&g_cbvRing);
+        void* cpu = nullptr;
+        if (SUCCEEDED(hr)) hr = g_cbvRing->Map(0, nullptr, &cpu);
+        lh::log("record: constant buffer ring for tables (%llu MB, upload) -> 0x%08lX", (unsigned long long)(kCbvRing >> 20),
+                (unsigned long)hr);
+        if (FAILED(hr)) return false;
+        g_cbvRingCpu = (uint8_t*)cpu;
+        g_cbvRingGpu = g_cbvRing->GetGPUVirtualAddress();
+        return true;
+    }();
+    return ok;
+}
+// `bytes` (a multiple of 256, at most 64 KB) of the ring, never across its end: the position.
+uint64_t cbv_ring_take(uint32_t bytes) {
+    for (;;) {
+        const uint64_t cur = (uint64_t)g_cbvNext;
+        const uint64_t place = cur % kCbvRing;
+        const uint64_t start = place + bytes > kCbvRing ? cur + (kCbvRing - place) : cur;
+        if ((uint64_t)InterlockedCompareExchange64(&g_cbvNext, (LONG64)(start + bytes), (LONG64)cur) == cur) return start;
+    }
+}
+// Whether the ring place at `pos` (`bytes` long) has not been taken again since.
+bool cbv_ring_still(uint64_t pos, uint32_t bytes) { return (uint64_t)g_cbvNext - pos + bytes <= kCbvRing; }
+uint64_t* cbv_of(HeapData* h) {
+    uint64_t* m = h->cbv;
+    if (m) return m;
+    m = (uint64_t*)VirtualAlloc(nullptr, (SIZE_T)h->desc.NumDescriptors * 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!m) return nullptr;
+    if (InterlockedCompareExchangePointer((void* volatile*)&h->cbv, m, nullptr) != nullptr) {
+        VirtualFree(m, 0, MEM_RELEASE);
+        m = h->cbv;
+    }
+    return m;
+}
+// PC slot `p` of `h` becomes the constant buffer of record `r` for list `s`. One ring copy per
+// record per recording of the list (the same constant buffer named by many tables is copied once).
+void table_cbv(ListState* s, HeapData* h, uint64_t p, uint32_t r, uint64_t key) {
+    uint64_t* c = cbv_of(h);
+    if (!c || !cbv_ring_ready()) return;
+    uint64_t* e = c + p * 2;
+    const uint32_t size = g_recCbv[r];
+    const uint32_t bytes = (size + 255) & ~255u;
+    uint64_t pos;
+    if (e[1] == key && e[0] && cbv_ring_still(e[0] - 1, bytes)) {
+        pos = e[0] - 1;  // the slot's own place (see above: kept for lists not yet submitted)
+    } else {
+        auto it = s->cbvByKey.find(key);
+        if (it != s->cbvByKey.end() && cbv_ring_still(it->second, bytes)) {
+            pos = it->second;
+        } else {
+            pos = cbv_ring_take(bytes);
+            rec(kCbvMade);
+        }
+        e[0] = pos + 1;
+        e[1] = key;
+    }
+    // Written every time: other records may have been copied into the slot meanwhile.
+    D3D12_CONSTANT_BUFFER_VIEW_DESC v{g_cbvRingGpu + pos % kCbvRing, bytes};
+    g_pcDevice->CreateConstantBufferView(&v, {(SIZE_T)(h->realCpuStart + p * h->increment)});
+    auto ins = s->cbvByKey.emplace(key, pos);
+    if (!ins.second) {
+        if (ins.first->second == pos) return;  // copied by this recording already
+        ins.first->second = pos;
+    }
+    s->cbvCopies.push_back({g_recAddr[r], pos, size});
+}
+void mirror_table(ListState* s, HeapData* h, uint64_t base, uint64_t pcBase, uint32_t count) {
     uint64_t* made = made_of(h);
     if (!made) return;
     for (uint32_t i = 0; i < count; i++) {
@@ -399,6 +500,12 @@ void mirror_table(HeapData* h, uint64_t base, uint64_t pcBase, uint32_t count) {
         const uint32_t r = read_tag(h->cpuStart + g * h->increment, &gen);
         if (r == UINT32_MAX) continue;  // nothing tagged there (counted by read_tag)
         const uint64_t key = (uint64_t)gen << 32 | r;
+        if (g_recCbv[r]) {  // a constant buffer: made for this list, every time (its bytes are copied at submission)
+            table_cbv(s, h, p, r, key);
+            host_tables_set(p, g_recStride[r], g_recAddr[r]);
+            made[p] = 0;  // the slot shows the ring, not the record
+            continue;
+        }
         if (made[p] == key) continue;
         g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(h->realCpuStart + p * h->increment)},
                                           {(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -406,6 +513,27 @@ void mirror_table(HeapData* h, uint64_t base, uint64_t pcBase, uint32_t count) {
         made[p] = key;
         rec(kMirrored);
     }
+}
+// Queue #10: before the lists go to the GPU, the constant buffers their tables name.
+void run_cbv_copies(void* list) {
+    ListState* s = data<ListData>(list)->state;
+    if (!s || s->cbvCopies.empty() || !g_cbvRingCpu) return;
+    for (const ListState::CbvCopy& c : s->cbvCopies) {
+        uint8_t* dst = g_cbvRingCpu + c.pos % kCbvRing;
+        if (!cbv_ring_still(c.pos, (c.size + 255) & ~255u)) {
+            rec(kCbvOverrun);
+            static volatile LONG n = 0;
+            if (InterlockedIncrement(&n) <= 8)
+                lh::log("record: a list's constant buffer copy (game 0x%llx, %u bytes) lost its ring place - the list waited "
+                        "more than %llu MB of constants", (unsigned long long)c.src, c.size, (unsigned long long)(kCbvRing >> 20));
+            continue;
+        }
+        if (!c.src || !safe_read_bytes(dst, (const void*)c.src, c.size)) {
+            memset(dst, 0, c.size);
+            rec(kCbvUnreadable);
+        }
+    }
+    rec(kCbvCopied, (LONG64)s->cbvCopies.size());
 }
 // The user-data value of a descriptor table: its byte offset in the bound heap (VIctory).
 uint32_t table_value(ListState* s, const TranslatedPipeline* tp, uint32_t slot, uint64_t handle) {
@@ -429,7 +557,7 @@ uint32_t table_value(ListState* s, const TranslatedPipeline* tp, uint32_t slot, 
                 }
         }
         if (pcBase + count > limit) rec(kTableOutside);
-        mirror_table(h, base, pcBase, count);
+        mirror_table(s, h, base, pcBase, count);
         return (uint32_t)(pcBase * h->increment);
     }
     return table_offset(s, handle);
@@ -576,9 +704,28 @@ void census_detail(ListState* s, bool compute) {
                     const uint64_t ga = g_recAddr[r];
                     float f[8] = {};
                     const bool fr = ga && safe_read_bytes(f, (const void*)ga, sizeof(f));
-                    lh::log("census:       [%d] record %u: stride word 0x%08x, game address 0x%llx -> PC 0x%llx | game floats %s%g %g %g %g %g %g %g %g",
+                    lh::log("census:       [%d] record %u: stride word 0x%08x, game address 0x%llx -> PC 0x%llx%s | game floats %s%g %g %g %g %g %g %g %g",
                             k, r, g_recStride[r], (unsigned long long)ga, (unsigned long long)(ga ? pc_gpu_address(ga) : 0),
-                            fr ? "" : "(unreadable) ", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+                            g_recCbv[r] ? " (constant buffer)" : "", fr ? "" : "(unreadable) ", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+                    static volatile LONG cbvRows = 0;
+                    if (g_recCbv[r] && InterlockedIncrement(&cbvRows) <= 24) {
+                        // Its 16-byte rows (the first 24 such buffers; up to 32 rows each: the vertex
+                        // stages read their matrices from rows such as 22-25).
+                        lh::log("census:         constant buffer of %u bytes", g_recCbv[r]);
+                        for (uint32_t row = 0; row < 32 && (row + 1) * 16 <= g_recCbv[r]; row++) {
+                            float q[4] = {};
+                            if (!safe_read_bytes(q, (const void*)(ga + row * 16), 16)) break;
+                            lh::log("census:         row %2u: %g %g %g %g", row, q[0], q[1], q[2], q[3]);
+                        }
+                    }
+                }
+                // Descriptors 0-3 of the table that hold no tag: their bytes (a console descriptor
+                // the game wrote itself would show here).
+                for (int k = 0; k < 4; k++) {
+                    uint32_t w[8] = {};
+                    if (!safe_read_bytes(w, (const void*)(at + (uint64_t)k * h->increment), sizeof(w)) || w[0] == 0x3156484C) continue;
+                    lh::log("census:       [%d] untagged: %08x %08x %08x %08x %08x %08x %08x %08x", k, w[0], w[1], w[2], w[3], w[4], w[5],
+                            w[6], w[7]);
                 }
             }
         }
@@ -654,6 +801,7 @@ bool prepare(void* self, bool compute, bool mesh = false) {
                 rec(kDummyRootView);
             }
             if (!va) return false;  // no dummy either: drawing would read address 0
+            if (v.kind == 0 && va % 256) rec(kRootCbvUnaligned);
             if (compute) {
                 if (v.kind == 0) L->SetComputeRootConstantBufferView(v.param, va);
                 else if (v.kind == 1) L->SetComputeRootShaderResourceView(v.param, va);
