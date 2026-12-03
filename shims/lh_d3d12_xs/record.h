@@ -534,6 +534,19 @@ void census_detail(ListState* s, bool compute) {
                 const bool ok = safe_read_bytes(d, (const void*)at, sizeof(d));
                 lh::log("census:       table descriptor 0 %s: %08x %08x %08x %08x %08x %08x %08x %08x%s", ok ? "" : "(unreadable)", d[0],
                         d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[0] == 0x3156484C ? " (Lockhart record tag)" : "");
+                // Up to 4 descriptors of the table: each record's view (stride word, game address, PC
+                // address) and the first floats the game has at that address.
+                for (int k = 0; k < 4; k++) {
+                    uint32_t gen = 0;
+                    const uint32_t r = read_tag(at + (uint64_t)k * h->increment, &gen);
+                    if (r == UINT32_MAX) continue;
+                    const uint64_t ga = g_recAddr[r];
+                    float f[8] = {};
+                    const bool fr = ga && safe_read_bytes(f, (const void*)ga, sizeof(f));
+                    lh::log("census:       [%d] record %u: stride word 0x%08x, game address 0x%llx -> PC 0x%llx | game floats %s%g %g %g %g %g %g %g %g",
+                            k, r, g_recStride[r], (unsigned long long)ga, (unsigned long long)(ga ? pc_gpu_address(ga) : 0),
+                            fr ? "" : "(unreadable) ", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+                }
             }
         }
         for (const StageBinding::View& v : b.views) {
