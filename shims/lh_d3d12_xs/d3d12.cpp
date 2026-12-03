@@ -122,6 +122,7 @@ bool safe_read_bytes(void* dst, const void* src, size_t n);
 std::vector<uint32_t> root_tables_of(void* wrappedRootSignature);
 ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, uint64_t* offset, const char** why);
 bool recording_on();                                                         // record.h
+void describe_hung_dispatch(const void* pc, UINT index);                     // record.h
 void note_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r);  // record.h
 void record_report(LONG64 presents);                                        // record.h
 void copy_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE to, D3D12_CPU_DESCRIPTOR_HANDLE from);  // record.h
@@ -159,8 +160,14 @@ void report_removed(const char* where) {
                 lh::log("  unfinished command list %s on queue %s: %u of %u operations done",
                         n->pCommandListDebugNameA ? n->pCommandListDebugNameA : "(unnamed)",
                         n->pCommandQueueDebugNameA ? n->pCommandQueueDebugNameA : "(unnamed)", done, n->BreadcrumbCount);
-                if (n->pCommandHistory && done < n->BreadcrumbCount)
+                if (n->pCommandHistory && done < n->BreadcrumbCount) {
                     lh::log("    stopped at operation #%u (D3D12_AUTO_BREADCRUMB_OP %d)", done, (int)n->pCommandHistory[done]);
+                    if (n->pCommandHistory[done] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH) {
+                        UINT index = 0;  // the dispatches before it in the same list
+                        for (UINT i = 0; i < done; i++) index += n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+                        describe_hung_dispatch(n->pCommandList, index);
+                    }
+                }
             }
         }
         dred->Release();

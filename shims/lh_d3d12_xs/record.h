@@ -25,6 +25,9 @@
 // CopyResourceX, ResolveSubresource, UAV clears whose CPU handle is in a shader-visible heap,
 // queries. LH_DRAW=0 turns recording off (the stage-1 behaviour).
 
+// PC command list -> its ListState (dispatchLog), for GPU hang reports.
+SRWLOCK g_listByPcLock = SRWLOCK_INIT;
+std::unordered_map<const void*, ListState*> g_listByPc;
 bool recording_on() {
     static const bool on = [] {
         char v[8] = {};
@@ -941,6 +944,38 @@ void WINAPI Rec_Dispatch(void* self, UINT x, UINT y, UINT z) {
     if (!x || !y || !z || !prepare(self, true)) return;
     rl(self)->Dispatch(x, y, z);
     rec(kDispatches);
+    ListState* s = list_state(self);
+    if (s->dispatchLog.empty()) {
+        AcquireSRWLockExclusive(&g_listByPcLock);
+        g_listByPc[rl(self)] = s;
+        ReleaseSRWLockExclusive(&g_listByPcLock);
+    }
+    s->dispatchLog.push_back({s->pipeline, x, y, z});
+}
+// A GPU hang (report_removed): DRED says the PC list `pc` stopped at its dispatch number `index`
+// (counted from 0 among its dispatches). Which pipeline that was, with its shaders' file names.
+void describe_hung_dispatch(const void* pc, UINT index) {
+    AcquireSRWLockShared(&g_listByPcLock);
+    auto it = g_listByPc.find(pc);
+    ListState* s = it == g_listByPc.end() ? nullptr : it->second;
+    ReleaseSRWLockShared(&g_listByPcLock);
+    if (!s || index >= s->dispatchLog.size()) {
+        lh::log("    (dispatch #%u of this list: not one Lockhart recorded)", index);
+        return;
+    }
+    const ListState::DispatchRec& d = s->dispatchLog[index];
+    lh::log("    that is dispatch #%u of the list: %ux%ux%u groups, pipeline %p", index, d.x, d.y, d.z, d.pipeline);
+    const TranslatedPipeline* tp = d.pipeline ? translated_pipeline(d.pipeline) : nullptr;
+    if (!tp) return;
+    AcquireSRWLockShared(&g_txLock);
+    for (const StageBinding& b : tp->stages) {
+        const char* name = "(name not known)";
+        if (g_txShaders)
+            for (auto& kv : *g_txShaders)
+                if (kv.second == b.shader) name = kv.first.c_str();
+        lh::log("      stage %u shader: %s", b.shader ? b.shader->stage : 0u, name);
+    }
+    ReleaseSRWLockShared(&g_txLock);
 }
 void WINAPI Rec_DispatchMesh(void* self, UINT x, UINT y, UINT z) {
     ListState* s = list_state(self);
