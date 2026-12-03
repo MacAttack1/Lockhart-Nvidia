@@ -33,8 +33,95 @@ extern "C" uint32_t lh_ffxDestroyContext(void** context, const void*) {
     return 0;  // destroying nothing is fine
 }
 
+// ffxQuery answers the upscaler's arithmetic queries itself: they need no provider, and the game
+// relies on them. Its upscaler object (vtable game+0x6300b50) asks the jitter phase count
+// (type 0x10004 { header; renderWidth @0x10; displayWidth @0x14; int32* out @0x18 }) into its +0x10c
+// and later takes frame % phaseCount (game+0x28f03e8): with "no provider" the count stayed 0 and
+// a Series S run - which upscales its 1080p picture - died on a divide by zero while loading.
+// Formulas and layouts of AMD's FidelityFX SDK (MIT; ffx_upscale.h, ffxFsr3GetJitterPhaseCount,
+// ffxFsr3GetJitterOffset, the quality-mode ratios).
+namespace {
+constexpr uint64_t kQueryUpscaleRatio = 0x00010002, kQueryRenderResolution = 0x00010003, kQueryJitterPhaseCount = 0x00010004,
+                   kQueryJitterOffset = 0x00010005;
+float quality_ratio(uint32_t mode) {
+    switch (mode) {
+        case 0: return 1.0f;   // native AA
+        case 1: return 1.5f;   // quality
+        case 2: return 1.7f;   // balanced
+        case 3: return 2.0f;   // performance
+        case 4: return 3.0f;   // ultra performance
+        default: return 0.0f;
+    }
+}
+float halton(int32_t index, int32_t base) {
+    float f = 1.0f, result = 0.0f;
+    for (int32_t i = index; i > 0;) {
+        f /= (float)base;
+        result += f * (float)(i % base);
+        i = i / base;
+    }
+    return result;
+}
+}  // namespace
+
 LH_EXPORT(lh_ffxQuery, "ffxQuery")
-extern "C" uint32_t lh_ffxQuery(void**, void*) { return FFX_API_RETURN_NO_PROVIDER; }
+extern "C" uint32_t lh_ffxQuery(void**, void* desc) {
+    if (!desc) return FFX_API_RETURN_ERROR;
+    uint8_t* q = (uint8_t*)desc;
+    const uint64_t type = *(const uint64_t*)q;
+    static volatile LONG logged = 0;
+    const bool log = InterlockedIncrement(&logged) <= 8;
+    switch (type) {
+        case kQueryJitterPhaseCount: {
+            const uint32_t render = *(const uint32_t*)(q + 0x10), display = *(const uint32_t*)(q + 0x14);
+            int32_t* out = *(int32_t**)(q + 0x18);
+            const float ratio = render ? (float)display / (float)render : 1.0f;
+            int32_t n = (int32_t)(8.0f * ratio * ratio);
+            if (n < 1) n = 1;
+            if (out) *out = n;
+            if (log) lh::log("FidelityFX: jitter phase count for %u -> %u wide: %d", render, display, n);
+            return 0;
+        }
+        case kQueryJitterOffset: {
+            const int32_t index = *(const int32_t*)(q + 0x10), count = *(const int32_t*)(q + 0x14);
+            float* x = *(float**)(q + 0x18);
+            float* y = *(float**)(q + 0x20);
+            const int32_t base = 1 + (count > 0 ? ((index % count) + count) % count : 0);
+            if (x) *x = halton(base, 2) - 0.5f;
+            if (y) *y = halton(base, 3) - 0.5f;
+            return 0;
+        }
+        case kQueryUpscaleRatio: {
+            const float r = quality_ratio(*(const uint32_t*)(q + 0x10));
+            float* out = *(float**)(q + 0x18);
+            if (!r) return FFX_API_RETURN_ERROR;
+            if (out) *out = r;
+            return 0;
+        }
+        case kQueryRenderResolution: {
+            const uint32_t w = *(const uint32_t*)(q + 0x10), h = *(const uint32_t*)(q + 0x14);
+            const float r = quality_ratio(*(const uint32_t*)(q + 0x18));
+            uint32_t* ow = *(uint32_t**)(q + 0x20);
+            uint32_t* oh = *(uint32_t**)(q + 0x28);
+            if (!r) return FFX_API_RETURN_ERROR;
+            if (ow) *ow = (uint32_t)((float)w / r);
+            if (oh) *oh = (uint32_t)((float)h / r);
+            if (log) lh::log("FidelityFX: render resolution for %ux%u, quality mode %u: %ux%u", w, h, *(const uint32_t*)(q + 0x18),
+                             (uint32_t)((float)w / r), (uint32_t)((float)h / r));
+            return 0;
+        }
+        case 0x00010008: {
+            // GPU memory the upscaler uses ({ header; FfxApiEffectMemoryUsage* @0x10 } = two uint64):
+            // none. The game adds the first to a total (game+0x28f0656) whatever the return code.
+            uint64_t* out = *(uint64_t**)(q + 0x10);
+            if (out) out[0] = out[1] = 0;
+            return 0;
+        }
+        default:
+            if (log) lh::log("FidelityFX: ffxQuery(type 0x%llx) -> no provider", (unsigned long long)type);
+            return FFX_API_RETURN_NO_PROVIDER;
+    }
+}
 
 LH_EXPORT(lh_ffxDispatch, "ffxDispatch")
 extern "C" uint32_t lh_ffxDispatch(void**, const void*) { return FFX_API_RETURN_ERROR; }
