@@ -2733,9 +2733,12 @@ void WINAPI Device_CreateUnorderedAccessViewAtAddress(void* self, const D3D12_RE
     static volatile LONG n = 0;
     const bool verbose = InterlockedIncrement(&n) <= 30;
     if (verbose && x && rd)
-        lh::log("device #71 UAV at address 0x%llx, counter 0x%llx (memory: dim %d, %llu bytes; view: format %d, dimension %d)",
+        lh::log("device #71 UAV at address 0x%llx, counter 0x%llx (memory: dim %d, %llu bytes; view: format %d, dimension %d; "
+                "buffer: first %llu, %u elements, stride %u, counter offset %llu, flags 0x%x)",
                 (unsigned long long)x->address, (unsigned long long)x->counter, (int)rd->Dimension, rd->Width,
-                (int)x->view.Format, (int)x->view.ViewDimension);
+                (int)x->view.Format, (int)x->view.ViewDimension, (unsigned long long)x->view.Buffer.FirstElement,
+                x->view.Buffer.NumElements, x->view.Buffer.StructureByteStride,
+                (unsigned long long)x->view.Buffer.CounterOffsetInBytes, (unsigned)x->view.Buffer.Flags);
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!x || !dest_ok(dest, h, "UAV (#71)", true)) return;
     ID3D12Device* dev = data<DeviceData>(self)->real;
@@ -2764,6 +2767,28 @@ void WINAPI Device_CreateUnorderedAccessViewAtAddress(void* self, const D3D12_RE
         return;
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC v = x->view;
+    if (buffer) {
+        // PC's buffer UAV rules (an invalid one removes the device - a run died with 0x887A0001
+        // while dozens of these were made): raw = R32_TYPELESS + RAW flag, no stride; structured =
+        // a stride and no format; typed = a format and no stride. The console takes a view with no
+        // format and no stride as 32-bit words (xcl-dev/xcl buffer_words_at), and R32_TYPELESS as
+        // raw: both become raw views here.
+        const bool typeless = v.Format == DXGI_FORMAT_R32_TYPELESS;
+        if (!v.Buffer.StructureByteStride && (v.Format == DXGI_FORMAT_UNKNOWN || typeless)) {
+            v.Format = DXGI_FORMAT_R32_TYPELESS;
+            v.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        } else if (v.Buffer.StructureByteStride) {
+            v.Format = DXGI_FORMAT_UNKNOWN;
+            v.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+        } else {
+            v.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+        }
+        v.Buffer.CounterOffsetInBytes = 0;
+        if (!v.Buffer.NumElements) {
+            null_uav(dev, x->view, h);
+            return;
+        }
+    }
     if (offset) {
         if (!buffer) {
             if (verbose) lh::log("  texture UAV at offset 0x%llx inside a resource - null view", (unsigned long long)offset);
@@ -2776,18 +2801,35 @@ void WINAPI Device_CreateUnorderedAccessViewAtAddress(void* self, const D3D12_RE
             return;
         }
     }
-    v.Format = (DXGI_FORMAT)host_view_format(r, (UINT)v.Format, 'U');  // same PC format rules as #19
-    // The counter: a buffer at its own address (none when 0). PC wants no offset without one.
+    if (!buffer || (v.Format != DXGI_FORMAT_UNKNOWN && v.Format != DXGI_FORMAT_R32_TYPELESS))
+        v.Format = (DXGI_FORMAT)host_view_format(r, (UINT)v.Format, 'U');  // same PC format rules as #19
+    if (buffer && v.Buffer.Flags == D3D12_BUFFER_UAV_FLAG_RAW && (v.Buffer.FirstElement * 4) % 16) {
+        // A raw view starts on a 16-byte boundary on PC.
+        static volatile LONG mis = 0;
+        if (InterlockedIncrement(&mis) <= 8)
+            lh::log("  #71: raw view from byte %llu is not 16-byte aligned - null view",
+                    (unsigned long long)(v.Buffer.FirstElement * 4));
+        null_uav(dev, x->view, h);
+        return;
+    }
+    // The counter: a buffer at its own address (none when 0), structured views only; PC places
+    // it at a multiple of 4096 bytes in a buffer the GPU may write.
     ID3D12Resource* counter = nullptr;
-    if (buffer) {
-        v.Buffer.CounterOffsetInBytes = 0;
-        if (x->counter) {
-            uint64_t co = 0;
-            counter = resource_at(x->counter, &co);
-            if (counter && counter->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && co % 4 == 0)
-                v.Buffer.CounterOffsetInBytes = co;
-            else
+    if (buffer && x->counter && v.Buffer.StructureByteStride) {
+        uint64_t co = 0;
+        counter = resource_at(x->counter, &co);
+        if (counter) {
+            const D3D12_RESOURCE_DESC cd = counter->GetDesc();
+            if (cd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || co % 4096 || co + 4 > cd.Width ||
+                !(cd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+                static volatile LONG bad = 0;
+                if (InterlockedIncrement(&bad) <= 8)
+                    lh::log("  #71: counter at 0x%llx (offset %llu in its buffer) cannot be a PC counter - view without one",
+                            (unsigned long long)x->counter, (unsigned long long)co);
                 counter = nullptr;
+            } else {
+                v.Buffer.CounterOffsetInBytes = co;
+            }
         }
     }
     {
