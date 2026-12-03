@@ -350,16 +350,68 @@ void sample_texture(ID3D12CommandQueue* queue, ID3D12Resource* r, const char* la
     if (rb) rb->Release();
 }
 
-void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource) {
+bool compose_record(ID3D12GraphicsCommandList* L, ID3D12Resource* bb, DXGI_FORMAT fmt, UINT w, UINT h,
+                    ID3D12Resource* const* src, const float (*uv)[4], UINT n, UINT slot);  // present_compose.h
+void present_composed(ID3D12CommandQueue* queue, ID3D12Resource* const* src, const float (*uv)[4], UINT n);
+void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* const* planeRes,
+                   const RECT* const* planeRects, UINT n) {
     static const bool off = [] {
         char v[8] = {};
         return GetEnvironmentVariableA("LH_NO_PRESENT", v, sizeof(v)) && v[0] == '1';
     }();
-    if (off || !queue) return;
+    if (off || !queue || !n) return;
     static volatile LONG why = 0;
-    ID3D12Resource* src = res_real(xboxResource);
+    if (qd.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        // Several planes, or one shown from part of itself: composed (present_compose.h).
+        ID3D12Resource* src[8] = {};
+        float uv[8][4];
+        UINT m = 0;
+        bool partial = false;
+        for (UINT i = 0; i < n && i < 8; i++) {
+            ID3D12Resource* r = res_real(planeRes[i]);
+            if (!r) continue;
+            const D3D12_RESOURCE_DESC d = r->GetDesc();
+            if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 ||
+                present_format(d.Format) == DXGI_FORMAT_UNKNOWN) {
+                static volatile LONG odd = 0;
+                if (InterlockedIncrement(&odd) <= 4)
+                    lh::log("present: plane %u (%llux%u, format %d) cannot be shown - left out", i, d.Width, d.Height, (int)d.Format);
+                continue;
+            }
+            float f[4] = {0, 0, 1, 1};
+            if (const RECT* rc = planeRects[i]) {
+                RECT q{};
+                if (!safe_read_bytes(&q, rc, sizeof(q))) q = RECT{};  // no __try here: this function has statics (C2712)
+                if (q.right > q.left && q.bottom > q.top && q.left >= 0 && q.top >= 0 && (UINT64)q.right <= d.Width &&
+                    (UINT)q.bottom <= d.Height) {
+                    f[0] = (float)q.left / d.Width, f[1] = (float)q.top / d.Height;
+                    f[2] = (float)q.right / d.Width, f[3] = (float)q.bottom / d.Height;
+                    partial |= f[0] != 0 || f[1] != 0 || f[2] != 1 || f[3] != 1;
+                }
+            }
+            src[m] = r;
+            memcpy(uv[m], f, sizeof(f));
+            m++;
+        }
+        static UINT lastCount = 0;
+        if (n != lastCount) {
+            lastCount = n;
+            lh::log("present: the game now presents %u plane(s)", n);
+            for (UINT i = 0; i < m; i++) {
+                const D3D12_RESOURCE_DESC d = src[i]->GetDesc();
+                lh::log("  plane %u: %llux%u, format %d, source (%.3f %.3f)-(%.3f %.3f)", i, d.Width, d.Height, (int)d.Format, uv[i][0],
+                        uv[i][1], uv[i][2], uv[i][3]);
+            }
+        }
+        if (m > 1 || partial) {
+            g_presented = src[0];
+            present_composed(queue, src, uv, m);
+            return;
+        }
+    }
+    ID3D12Resource* src = res_real(planeRes[0]);
     if (!src) {
-        if (InterlockedIncrement(&why) <= 3) lh::log("present: plane 0 has no resource Lockhart knows (%p)", xboxResource);
+        if (InterlockedIncrement(&why) <= 3) lh::log("present: plane 0 has no resource Lockhart knows (%p)", planeRes[0]);
         return;
     }
     if (qd.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -439,6 +491,96 @@ void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd
             queue->Signal(p.fence, p.next++);
             p.slot = (s + 1) % 3;
             if (sample && p.readback) present_summary(p, d, fp, k);
+            if (FAILED(hr)) {
+                static volatile LONG bad = 0;
+                if (InterlockedIncrement(&bad) <= 5) lh::log("present: Present failed 0x%08lX", (unsigned long)hr);
+                if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) p.broken = true;
+            }
+        } else {
+            p.list->Close();
+        }
+        if (bb) bb->Release();
+    }
+    ReleaseSRWLockExclusive(&g_presentLock);
+}
+
+// Planes composed into the swap chain's buffer (present_compose.h), sized as the largest plane.
+void present_composed(ID3D12CommandQueue* queue, ID3D12Resource* const* src, const float (*uv)[4], UINT n) {
+    D3D12_RESOURCE_DESC d = src[0]->GetDesc();
+    for (UINT i = 1; i < n; i++) {
+        const D3D12_RESOURCE_DESC e = src[i]->GetDesc();
+        if (e.Width * e.Height > d.Width * d.Height) d.Width = e.Width, d.Height = e.Height;
+    }
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.MipLevels = 1;
+    d.DepthOrArraySize = 1;
+    const DXGI_FORMAT f = DXGI_FORMAT_R8G8B8A8_UNORM;
+    AcquireSRWLockExclusive(&g_presentLock);
+    Presenter& p = g_present;
+    if (!p.broken && present_setup(p, queue, d, f)) {
+        UINT s = p.slot;
+        if (p.fence->GetCompletedValue() < p.slotValue[s] && SUCCEEDED(p.fence->SetEventOnCompletion(p.slotValue[s], p.event)))
+            WaitForSingleObject(p.event, 1000);
+        ID3D12Resource* bb = nullptr;
+        if (SUCCEEDED(p.alloc[s]->Reset()) && SUCCEEDED(p.list->Reset(p.alloc[s], nullptr)) &&
+            SUCCEEDED(p.swap->GetBuffer(p.swap->GetCurrentBackBufferIndex(), __uuidof(ID3D12Resource), (void**)&bb))) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = bb;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            p.list->ResourceBarrier(1, &b);
+            const bool drawn = compose_record(p.list, bb, f, (UINT)d.Width, d.Height, src, uv, n, s);
+            const LONG64 k = ++p.frames;
+            const bool sample = drawn && (k == 60 || k % 150 == 0);
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            if (sample) {
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                p.list->ResourceBarrier(1, &b);
+                b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                const D3D12_RESOURCE_DESC bd0 = bb->GetDesc();
+                UINT64 bytes = 0;
+                g_pcDevice->GetCopyableFootprints(&bd0, 0, 1, 0, &fp, nullptr, nullptr, &bytes);
+                if (!p.readback || p.readbackSize < bytes) {
+                    if (p.readback) p.readback->Release();
+                    p.readback = nullptr;
+                    D3D12_HEAP_PROPERTIES hp{};
+                    hp.Type = D3D12_HEAP_TYPE_READBACK;
+                    D3D12_RESOURCE_DESC rbd{};
+                    rbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    rbd.Width = bytes;
+                    rbd.Height = 1;
+                    rbd.DepthOrArraySize = 1;
+                    rbd.MipLevels = 1;
+                    rbd.SampleDesc.Count = 1;
+                    rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    if (SUCCEEDED(g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                      nullptr, __uuidof(ID3D12Resource), (void**)&p.readback)))
+                        p.readbackSize = bytes;
+                }
+                if (p.readback) {
+                    D3D12_TEXTURE_COPY_LOCATION rb{}, from{};
+                    rb.pResource = p.readback;
+                    rb.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    rb.PlacedFootprint = fp;
+                    from.pResource = bb;
+                    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    p.list->CopyTextureRegion(&rb, 0, 0, 0, &from, nullptr);
+                }
+            }
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            p.list->ResourceBarrier(1, &b);
+            p.list->Close();
+            ID3D12CommandList* lists[] = {p.list};
+            queue->ExecuteCommandLists(1, lists);
+            HRESULT hr = p.swap->Present(0, 0);
+            p.slotValue[s] = p.next;
+            queue->Signal(p.fence, p.next++);
+            p.slot = (s + 1) % 3;
+            if (sample && p.readback) present_summary(p, bb->GetDesc(), fp, k);
+            report_removed("present (composed planes)");
             if (FAILED(hr)) {
                 static volatile LONG bad = 0;
                 if (InterlockedIncrement(&bad) <= 5) lh::log("present: Present failed 0x%08lX", (unsigned long)hr);

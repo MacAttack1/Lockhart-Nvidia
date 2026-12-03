@@ -404,7 +404,8 @@ inline LONG64 now_us() {
     QueryPerformanceCounter(&c);
     return (LONG64)(c.QuadPart * 1000000 / f.QuadPart);
 }
-void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource);
+void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* const* planeRes,
+                   const RECT* const* planeRects, UINT n);
 void sample_texture(ID3D12CommandQueue* queue, ID3D12Resource* r, const char* label);  // present.h
 ID3D12Resource* census_rt(int i);                                                      // record.h
 void view_probe_report();                                                              // view_probe.h
@@ -445,16 +446,27 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
         lh::log("queue #32 PresentX #%lld (%u planes)", (long long)k, planes);
         record_report(k);
     }
-    // Plane 0 = { UINT64 token; UINT count; ID3D12Resource* const* resources; ... }
-    struct Plane { uint64_t token; uint32_t count; void* const* resources; };
-    void* frame = nullptr;
+    // Planes, 0x48 bytes apart: { UINT64 token; UINT count @8; ID3D12Resource* const* resources @0x10;
+    // const RECT* source @0x18; ... } (present_compose.h). Plane 0 is the game's picture.
+    void* planeRes[8] = {};
+    const RECT* planeRects[8] = {};
+    UINT n = 0;
     __try {
-        auto pl = (const Plane*)params;
-        if (planes && pl && pl->count && pl->resources) frame = pl->resources[0];
+        const uint8_t* pl = (const uint8_t*)params;
+        for (UINT i = 0; pl && i < planes && i < 8; i++) {
+            const uint8_t* q = pl + i * 0x48;
+            const uint32_t count = *(const uint32_t*)(q + 8);
+            void* const* list = *(void* const* const*)(q + 0x10);
+            if (!count || !list || !list[0]) continue;
+            planeRes[n] = list[0];
+            planeRects[n] = *(const RECT* const*)(q + 0x18);
+            n++;
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        frame = nullptr;
+        n = 0;
     }
-    if (frame) present_frame(data<QueueData>(self)->real, data<QueueData>(self)->desc, frame);
+    void* frame = n ? planeRes[0] : nullptr;
+    if (n) present_frame(data<QueueData>(self)->real, data<QueueData>(self)->desc, planeRes, planeRects, n);
     view_probe_report();  // view_probe.h: once, after the probed lists ran
     retire_tick(k);       // resources the game let go two frames ago
     if (k % 150 == 0) {
@@ -3476,6 +3488,7 @@ void view_probe(ListState* s, ID3D12GraphicsCommandList* L, uint32_t first, cons
 #include "record.h"
 #include "rect_gs_compile.h"
 #include "view_probe.h"
+#include "present_compose.h"
 
 // ---- resource lifetimes ----------------------------------------------------------------------
 // The game's resources were never freed: Release on any of Lockhart's objects did nothing, so
