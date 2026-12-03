@@ -497,6 +497,28 @@ void census_detail(ListState* s, bool compute) {
         if (!b.shader) continue;
         lh::log("census:   stage %u: %u user-data dwords, %zu root views; DXIL %zu bytes", (unsigned)b.shader->stage, b.userDataDwords,
                 b.views.size(), b.shader->dxil.size());
+        {
+            // The host program itself, once per program (first 6): hex, 64 bytes a line, for offline
+            // disassembly (llvm-dis reads the DXIL part).
+            static const void* dumped[6] = {};
+            bool seen = false;
+            int slot = -1;
+            for (int k = 0; k < 6; k++) {
+                if (dumped[k] == b.shader) seen = true;
+                if (!dumped[k] && slot < 0) slot = k;
+            }
+            if (!seen && slot >= 0) {
+                dumped[slot] = b.shader;
+                const std::vector<uint8_t>& x = b.shader->dxil;
+                lh::log("census:     program %p (stage %u, %zu bytes) begins", (const void*)b.shader, (unsigned)b.shader->stage, x.size());
+                for (size_t o = 0; o < x.size(); o += 64) {
+                    char line[140];
+                    size_t w = 0;
+                    for (size_t j = o; j < x.size() && j < o + 64; j++) w += (size_t)snprintf(line + w, sizeof(line) - w, "%02x", x[j]);
+                    lh::log("census:     hex %06zx %s", o, line);
+                }
+            }
+        }
         if (b.shader->stage == 4) {  // the vertex stage's inputs, from its DXIL input signature
             const auto* d = b.shader->dxil.data();
             const size_t n = b.shader->dxil.size();
