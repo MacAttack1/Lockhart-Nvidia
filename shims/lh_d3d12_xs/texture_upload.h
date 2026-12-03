@@ -26,7 +26,22 @@ struct TexUpload {
     uint64_t hash;        // sample hash of the memory last uploaded (0: never)
     volatile LONG gpuWritten;
     volatile LONG logged;
+    // census: what the last submission that named it found, and how often it was uploaded.
+    volatile LONG last;  // 0 never named, 1 GPU-written, 2 nothing readable, 3 all zero, 4 unchanged, 5 uploaded, 6 upload failed
+    volatile LONG uploads;
 };
+const char* const kTexLast[] = {"never named at a submission", "GPU-written (left to the GPU)", "memory not readable",
+                                "memory all zero", "memory unchanged since its upload", "uploaded", "upload failed"};
+// census: one line on a texture's upload state.
+void tex_describe(void* p, char* out, size_t n) {
+    const TexUpload* t = (const TexUpload*)p;
+    if (!t) {
+        snprintf(out, n, "no upload (render target, depth, UAV or not from the game's memory)");
+        return;
+    }
+    snprintf(out, n, "game 0x%llx, %llu bytes, uploaded %ld times, last submission: %s", (unsigned long long)t->address,
+             (unsigned long long)t->tex.size, (long)t->uploads, kTexLast[t->last >= 0 && t->last <= 6 ? t->last : 0]);
+}
 SRWLOCK g_texLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12Resource*, TexUpload*> g_texByReal;
 volatile LONG g_texRegistered = 0, g_texRefused = 0;
@@ -264,15 +279,18 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
         TexUpload* t = (TexUpload*)v;
         if (t->gpuWritten) {
             InterlockedIncrement64(&g_texSkippedGpu);
+            t->last = 1;
             continue;
         }
         uint64_t h = 0;
         bool zero = false;
         if (!tex_sample(t, &h, &zero)) {
             InterlockedIncrement64(&g_texUnreadable);
+            t->last = 2;
             continue;
         }
         if (zero) InterlockedIncrement64(&g_texZero);
+        t->last = zero ? 3 : h == t->hash ? 4 : t->last;
         if (zero || h == t->hash) continue;  // nothing written yet / nothing new
         if (!L) {
             const D3D12_COMMAND_LIST_TYPE type = q->desc.Type;
@@ -284,7 +302,15 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
             }
         }
         AcquireSRWLockExclusive(&t->lock);
-        if (h != t->hash && tex_upload(t, L, keep)) done.push_back({t, h});
+        if (h != t->hash) {
+            if (tex_upload(t, L, keep)) {
+                done.push_back({t, h});
+                t->last = 5;
+                InterlockedIncrement(&t->uploads);
+            } else {
+                t->last = 6;
+            }
+        }
         ReleaseSRWLockExclusive(&t->lock);
     }
     if (L) {

@@ -58,8 +58,12 @@ volatile LONG g_census = 0;  // census(): draws left to describe
 thread_local uint32_t t_lastTable[2];  // table_value: the last table's declared size and the size mirrored (census)
 void record_report(LONG64 presents) {
     if (!recording_on()) return;
-    if (presents == 600) InterlockedExchange(&g_census, 60);   // the next 60 draws, dispatches and clears in detail
-    if (presents == 3000) InterlockedExchange(&g_census, 40);  // and once more later, past start-up
+    if (presents < 0) {
+        presents = -presents;  // census_on_change: the counters only
+    } else {
+        if (presents == 600) InterlockedExchange(&g_census, 60);   // the next 60 draws, dispatches and clears in detail
+        if (presents == 3000) InterlockedExchange(&g_census, 40);  // and once more later, past start-up
+    }
     char line[1600];
     int o = snprintf(line, sizeof(line), "record (after %lld frames):", (long long)presents);
     for (int i = 0; i < kRecCounters && o < (int)sizeof(line) - 80; i++) {
@@ -102,6 +106,7 @@ void census_on_change(LONG64 k) {
     static volatile LONG windows = 0;
     if (!recording_on() || InterlockedIncrement(&windows) > 6) return;
     lh::log("census: the picture changed at frame %lld - the next 40 commands in detail", (long long)k);
+    record_report(-k);  // the counters as they stand (negative: not a regular report)
     for (int i = 0; i < 8; i++) g_censusRt[i] = nullptr;
     view_probe_rearm();
     InterlockedExchange64(&g_censusSampleAt, k + 2);
@@ -763,8 +768,10 @@ void census_detail(ListState* s, bool compute, ID3D12GraphicsCommandList* L = nu
                             g_recCbv[r] ? " (constant buffer)" : "", fr ? "" : "(unreadable) ", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
                     if (ID3D12Resource* tr = g_recRes[r]) {
                         char tb[64];
-                        lh::log("census:         texture %p %s%s%s", (void*)tr, res_text(tr, tb, sizeof(tb)),
-                                g_recTex[r] ? " (contents from the game's memory)" : "", tr == g_presented ? " (the presented one)" : "");
+                        char td[200];
+                        tex_describe(g_recTex[r], td, sizeof(td));
+                        lh::log("census:         texture %p %s%s | %s", (void*)tr, res_text(tr, tb, sizeof(tb)),
+                                tr == g_presented ? " (the presented one)" : "", td);
                     }
                     static volatile LONG cbvRows = 0;
                     if (g_recCbv[r] && InterlockedIncrement(&cbvRows) <= 24) {
