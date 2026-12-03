@@ -328,11 +328,60 @@ HRESULT WINAPI Queue_ResumeX(void*) { return S_OK; }
 void WINAPI Queue_GetDesc(void* self, D3D12_COMMAND_QUEUE_DESC* out) {
     if (out) *out = data<QueueData>(self)->real->GetDesc();
 }
-// #31 CopyPageMappingsBatchX(count, batches, pool, poolPages, flags): tiled-resource page
-// mappings. shortcut: accepted, not applied yet (no tiled resources on the PC side).
-HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void*, uint64_t, UINT, UINT) {
-    static volatile LONG n = 0;
-    if (InterlockedIncrement(&n) <= 4) lh::log("queue #31 CopyPageMappingsBatchX(%u batches) - not applied yet", count);
+// #31 CopyPageMappingsBatchX(count, batches, pool, poolPages, flags): the game streams its
+// textures into pages of a pool (memory it mapped physical pages into; DirectStorage fills them
+// by page number) and has the GPU map those pages into its tiled heap, where the textures are
+// placed. On the console that edits page tables the CPU shares; here xmem maps the same
+// physical pages at those addresses (LockhartMapAlias), so the textures' memory holds their
+// texels and texture_upload.h can copy them to the PC textures. Without it that memory stayed
+// unmapped: the startup movie's Y/U/V planes (and the streamed textures) read as nothing - a
+// green movie. As VIctory queue.rs copy_page_mappings: batches {destination, count, ranges};
+// a range {kind, start, count} of 64 KB pages maps pool pages from `start` on (kind 0), pool
+// page `start` into each (1), unmaps (2) or leaves them (3). Done at once: every earlier
+// submission has run (record.h waits for each).
+struct PageRange { uint32_t kind, start, count; };
+struct PageBatch { uint64_t destination; uint32_t count; const PageRange* ranges; };
+HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void* batchesIn, uint64_t pool, UINT poolPages, UINT) {
+    typedef int(WINAPI * AliasFn)(uint64_t, uint64_t, uint64_t);
+    static const AliasFn alias = (AliasFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartMapAlias");
+    static volatile LONG calls = 0, failed = 0;
+    const LONG call = InterlockedIncrement(&calls);
+    if (!alias) {
+        if (call == 1) lh::log("queue #31 CopyPageMappingsBatchX: xmem has no LockhartMapAlias - not applied");
+        return S_OK;
+    }
+    const auto* batches = (const PageBatch*)batchesIn;
+    if (!batches && count) return E_INVALIDARG;
+    constexpr uint64_t kPage = 64 << 10;
+    uint64_t pages = 0;
+    bool ok = true;
+    for (UINT b = 0; b < count; b++) {
+        const PageBatch& pb = batches[b];
+        if (!pb.ranges) continue;
+        uint64_t at = pb.destination;
+        for (uint32_t i = 0; i < pb.count; i++) {
+            const PageRange& r = pb.ranges[i];
+            const uint64_t len = (uint64_t)r.count * kPage;
+            const uint64_t source = pool + (uint64_t)r.start * kPage;
+            switch (r.kind) {
+                case 0: ok &= (uint64_t)r.start + r.count <= poolPages && alias(at, source, len); break;
+                case 1:
+                    ok &= r.start < poolPages;
+                    for (uint32_t k = 0; k < r.count && r.start < poolPages; k++) ok &= alias(at + k * kPage, source, kPage) != 0;
+                    break;
+                case 2: ok &= alias(at, 0, len) != 0; break;
+                case 3: break;
+                default: ok = false; break;
+            }
+            if (r.kind <= 2) pages += r.count;
+            at += len;
+        }
+    }
+    if (!ok && InterlockedIncrement(&failed) <= 8)
+        lh::log("queue #31 CopyPageMappingsBatchX: a page mapping failed (pool 0x%llx, %u pages)", (unsigned long long)pool, poolPages);
+    if (call <= 4 || (call & (call - 1)) == 0)
+        lh::log("queue #31 CopyPageMappingsBatchX #%ld: %u batches, %llu pages mapped from pool 0x%llx%s", call, count,
+                (unsigned long long)pages, (unsigned long long)pool, ok ? "" : " (some failed)");
     return S_OK;
 }
 // #32 PresentX(planes, plane parameters, parameters): the frame is finished. Plane 0's first

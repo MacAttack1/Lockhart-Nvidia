@@ -644,6 +644,41 @@ extern "C" BOOL WINAPI lh_XMemMapPhysicalPagesScatter(void** vas, ULONG_PTR coun
 }
 
 // =====================================================================================
+// For d3d12_xs (queue #31 CopyPageMappingsBatchX): map the physical pages shown at
+// [from, from + len) at `to` as well, in place of what `to` showed; `from` 0 unmaps `to`.
+// The game streams textures into pages of a pool it mapped (XMemMapPhysicalPages, DirectStorage
+// filling them by page number), then has the GPU map those pages into its tiled heap, where the
+// textures are placed: on the console a queue command edits the GPU's page tables, which are the
+// CPU's too. VIctory xmem.rs map_alias does the same. Every source page is looked at before the
+// destination changes (a source page that is not mapped leaves the destination as it was);
+// 64 KB pages. Returns 1, or 0 with nothing changed.
+// =====================================================================================
+LH_EXPORT(lh_LockhartMapAlias, "LockhartMapAlias")
+extern "C" int WINAPI lh_LockhartMapAlias(uint64_t to, uint64_t from, uint64_t len) {
+    if (!to || (to % kPage) || (from % kPage) || (len % kPage)) return 0;
+    Lock l;
+    std::vector<uint64_t> pfns;
+    if (from) {
+        for (uint64_t k = 0; k < len; k += kPage) {
+            Reservation* src = find_res((const void*)(from + k));
+            if (!src || src->pfns.size() != src->slots.size()) return 0;
+            const size_t i = (size_t)(((const uint8_t*)(from + k) - src->base) / kPage);
+            if (i >= src->slots.size() || src->slots[i] != View) return 0;
+            pfns.push_back(src->pfns[i]);
+        }
+    }
+    for (uint64_t k = 0, n = 0; k < len; k += kPage, n++) {
+        Reservation* dst = find_res((const void*)(to + k));
+        if (!dst) return 0;
+        const size_t i = (size_t)(((const uint8_t*)(to + k) - dst->base) / kPage);
+        if (i >= dst->slots.size()) return 0;
+        const bool ok = from ? slot_map(*dst, i, pfns[(size_t)n]) : (dst->slots[i] == Placeholder || slot_to_placeholder(*dst, i));
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+// =====================================================================================
 // For the other Lockhart DLLs: which pagefile section (and offset) backs a mapped address.
 // d3d12_xs uses it to give the GPU a heap over the same memory the game writes through.
 // `contiguous` receives how many bytes from `va` continue linearly in the same section.
