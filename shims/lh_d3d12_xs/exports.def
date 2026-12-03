@@ -5,3 +5,4 @@ EXPORTS
     D3D12XboxCreateDevice=lh_D3D12XboxCreateDevice
     LockhartFootprints=lh_LockhartFootprints
     LockhartResourceTiling=lh_LockhartResourceTiling
+    LockhartUpscale=lh_LockhartUpscale

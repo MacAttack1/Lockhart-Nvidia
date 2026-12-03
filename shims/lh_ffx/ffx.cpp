@@ -123,5 +123,20 @@ extern "C" uint32_t lh_ffxQuery(void**, void* desc) {
     }
 }
 
+// ffxDispatch of the upscaler (desc type 0x10001, AMD's ffxDispatchDescUpscale: commandList @0x10,
+// colour @0x18, output @0x138 - 48-byte FfxApiResource each, the resource pointer first -,
+// renderSize @0x178; the game builds it so at game+0x28f016e): a bilinear stand-in that
+// d3d12_xs records on the game's list (LockhartUpscale), until AMD's PC FSR is wired in.
 LH_EXPORT(lh_ffxDispatch, "ffxDispatch")
-extern "C" uint32_t lh_ffxDispatch(void**, const void*) { return FFX_API_RETURN_ERROR; }
+extern "C" uint32_t lh_ffxDispatch(void**, const void* desc) {
+    if (!desc || *(const uint64_t*)desc != 0x00010001) return FFX_API_RETURN_ERROR;
+    const uint8_t* q = (const uint8_t*)desc;
+    typedef BOOL(WINAPI * UpscaleFn)(void*, void*, void*, UINT, UINT);
+    static UpscaleFn up = (UpscaleFn)GetProcAddress(GetModuleHandleW(L"d3d12_xs.dll"), "LockhartUpscale");
+    if (!up) return FFX_API_RETURN_ERROR;
+    void* list = *(void* const*)(q + 0x10);
+    void* color = *(void* const*)(q + 0x18);
+    void* output = *(void* const*)(q + 0x138);
+    const uint32_t rw = *(const uint32_t*)(q + 0x178), rh = *(const uint32_t*)(q + 0x17c);
+    return up(list, color, output, rw, rh) ? 0 : FFX_API_RETURN_ERROR;
+}

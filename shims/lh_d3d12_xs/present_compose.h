@@ -192,3 +192,144 @@ bool compose_record(ID3D12GraphicsCommandList* L, ID3D12Resource* bb, DXGI_FORMA
     }
     return true;
 }
+
+// ---- FidelityFX upscale stand-in -------------------------------------------------------------
+// As a Series S the game renders its scene below the output size and asks FSR (ffxDispatch, desc
+// type 0x10001) to upscale it into its output texture; with no upscaler the output stayed black
+// - the world came up black whenever the scene showed. Until AMD's PC FSR is wired in, the shim
+// (lh_ffx) has Lockhart record a plain bilinear upscale of the colour into the output on the
+// game's own command list: the picture without FSR's sharpening and temporal reconstruction.
+struct Upscaler {
+    ID3D12RootSignature* root = nullptr;
+    ID3D12PipelineState* pso = nullptr;
+    ID3D12DescriptorHeap* heap = nullptr;  // a ring of SRV/UAV pairs; the GPU is done with old ones (every submission is waited for)
+    UINT inc = 0, next = 0;
+    bool broken = false;
+};
+Upscaler g_upscale;
+constexpr UINT kUpscaleSlots = 256;
+bool upscale_ready() {
+    Upscaler& u = g_upscale;
+    if (u.pso) return true;
+    if (u.broken || !g_pcDevice) return false;
+    const char* hlsl =
+        "struct C { uint src; uint dst; uint rw; uint rh; uint ow; uint oh; };\n"
+        "ConstantBuffer<C> c : register(b0);\n"
+        "SamplerState s : register(s0);\n"
+        "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+        "    if (id.x >= c.ow || id.y >= c.oh) return;\n"
+        "    Texture2D<float4> t = ResourceDescriptorHeap[c.src];\n"
+        "    RWTexture2D<float4> o = ResourceDescriptorHeap[c.dst];\n"
+        "    uint tw, th;\n"
+        "    t.GetDimensions(tw, th);\n"
+        "    float2 uv = (float2(id.xy) + 0.5) / float2(c.ow, c.oh) * float2(c.rw, c.rh) / float2(tw, th);\n"
+        "    o[id.xy] = t.SampleLevel(s, uv, 0);\n"
+        "}\n";
+    std::string why;
+    AcquireSRWLockExclusive(&g_rectLock);
+    const std::vector<uint8_t> cs = rect_compile(hlsl, 6, &why, "cs");
+    ReleaseSRWLockExclusive(&g_rectLock);
+    if (cs.empty()) {
+        lh::log("FidelityFX stand-in: upscale shader not compiled (%s) - the scene stays black", why.c_str());
+        u.broken = true;
+        return false;
+    }
+    D3D12_ROOT_PARAMETER1 p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p.Constants = {0, 0, 6};
+    p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_STATIC_SAMPLER_DESC sd{};
+    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sd.MaxLOD = D3D12_FLOAT32_MAX;
+    sd.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rd{};
+    rd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    rd.Desc_1_1.NumParameters = 1;
+    rd.Desc_1_1.pParameters = &p;
+    rd.Desc_1_1.NumStaticSamplers = 1;
+    rd.Desc_1_1.pStaticSamplers = &sd;
+    rd.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    typedef HRESULT(WINAPI * SerFn)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+    static auto ser = (SerFn)GetProcAddress(pc_d3d12(), "D3D12SerializeVersionedRootSignature");
+    ID3DBlob *blob = nullptr, *err = nullptr;
+    HRESULT hr = ser ? ser(&rd, &blob, &err) : E_FAIL;
+    if (SUCCEEDED(hr)) {
+        hr = g_pcDevice->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                             (void**)&u.root);
+        blob->Release();
+    }
+    if (err) err->Release();
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = u.root;
+    pd.CS = {cs.data(), cs.size()};
+    if (SUCCEEDED(hr)) hr = g_pcDevice->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&u.pso);
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = kUpscaleSlots * 2;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (SUCCEEDED(hr)) hr = g_pcDevice->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&u.heap);
+    if (FAILED(hr)) {
+        lh::log("FidelityFX stand-in: pipeline not made (0x%08lX) - the scene stays black", (unsigned long)hr);
+        u.broken = true;
+        if (u.pso) u.pso->Release();
+        u.pso = nullptr;
+        return false;
+    }
+    u.inc = g_pcDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    lh::log("FidelityFX stand-in: bilinear upscale ready (AMD's FSR is not wired in yet)");
+    return true;
+}
+// Records the upscale of `color` (its top-left rw x rh) into all of `output` on the game's list.
+bool upscale_record(void* gameList, void* gameColor, void* gameOutput, UINT rw, UINT rh) {
+    if (!gameList || !upscale_ready()) return false;
+    ID3D12Resource* src = res_real(gameColor);
+    ID3D12Resource* dst = res_real(gameOutput);
+    static volatile LONG told = 0;
+    if (!src || !dst) {
+        if (InterlockedIncrement(&told) <= 4) lh::log("FidelityFX stand-in: colour or output is not a resource Lockhart knows");
+        return false;
+    }
+    const D3D12_RESOURCE_DESC sd = src->GetDesc(), dd = dst->GetDesc();
+    if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        !(dd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || sd.SampleDesc.Count > 1) {
+        if (InterlockedIncrement(&told) <= 4)
+            lh::log("FidelityFX stand-in: colour %llux%u (format %d) -> output %llux%u (format %d, flags 0x%x) cannot be done here",
+                    sd.Width, sd.Height, (int)sd.Format, dd.Width, dd.Height, (int)dd.Format, (unsigned)dd.Flags);
+        return false;
+    }
+    Upscaler& u = g_upscale;
+    const UINT slot = (UINT)(InterlockedIncrement((volatile LONG*)&u.next) % kUpscaleSlots) * 2;
+    D3D12_CPU_DESCRIPTOR_HANDLE h = u.heap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (SIZE_T)slot * u.inc;
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = (DXGI_FORMAT)host_view_format(src, (UINT)sd.Format, 'S');
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    g_pcDevice->CreateShaderResourceView(src, &sv, h);
+    h.ptr += u.inc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = (DXGI_FORMAT)host_view_format(dst, (UINT)dd.Format, 'U');
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    g_pcDevice->CreateUnorderedAccessView(dst, nullptr, &uv, h);
+    ListState* s = list_state(gameList);
+    ID3D12GraphicsCommandList* L = rl(gameList);
+    move_to(s, L, src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    move_to(s, L, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    L->SetDescriptorHeaps(1, &u.heap);
+    L->SetComputeRootSignature(u.root);
+    L->SetPipelineState(u.pso);
+    const UINT ow = (UINT)dd.Width, oh = dd.Height;
+    const uint32_t k[6] = {slot, slot + 1, rw ? rw : (UINT)sd.Width, rh ? rh : sd.Height, ow, oh};
+    L->SetComputeRoot32BitConstants(0, 6, k, 0);
+    L->Dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+    // The game's own heaps, root signatures and pipeline go back on at its next draw or dispatch.
+    s->boundHeaps[0] = s->boundHeaps[1] = nullptr;
+    s->boundRoot[0] = s->boundRoot[1] = nullptr;
+    s->boundPso = nullptr;
+    static volatile LONG done = 0;
+    if (InterlockedIncrement(&done) <= 2)
+        lh::log("FidelityFX stand-in: upscaled %ux%u of a %llux%u colour into %ux%u", k[2], k[3], sd.Width, sd.Height, ow, oh);
+    return true;
+}

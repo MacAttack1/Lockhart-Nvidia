@@ -33,6 +33,7 @@ struct TexUpload {
     volatile LONG last;  // 0 never named, 1 GPU-written, 2 nothing readable, 3 all zero, 4 unchanged, 5 uploaded, 6 upload failed
     volatile LONG uploads;
     volatile LONG dead;  // the game let go of the resource: never checked or uploaded again
+    volatile LONG64 namedAt;  // the frame (g_presents + 1) a submission last named it
 };
 const char* const kTexLast[] = {"never named at a submission", "GPU-written (left to the GPU)", "memory not readable",
                                 "memory all zero", "memory unchanged since its upload", "uploaded", "upload failed"};
@@ -361,6 +362,7 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
     for (void* v : all) {
         TexUpload* t = (TexUpload*)v;
         if (t->dead) continue;
+        t->namedAt = g_presents + 1;
         if (t->gpuWritten) {
             InterlockedIncrement64(&g_texSkippedGpu);
             t->last = 1;
@@ -447,6 +449,75 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
     for (ID3D12Resource* r : keep) r->Release();
 }
 
+// ---- textures whose memory the game used again ------------------------------------------------
+// The game streams textures through pools of its own memory and reuses the memory for the next
+// texture without telling anyone - no Release (it seldom has a resource object there at all: it
+// makes views at the address, #70). Each new texture got a new PC copy and the old ones stayed:
+// entering the world came to 3.6 GB of textures made for views at an address and 6.5 GB of
+// separate copies of placed textures, 6 GB of it in system memory the GPU read over PCIe, and
+// the GPU was reset. So a texture made over the console memory of older ones (their console
+// layout's bytes overlap) lets go of those it overlaps - unless a submission named one in the
+// last two frames: then both are in use (the game views memory two ways) and both stay. What
+// is let go is released two frames later with the game's own releases (retire_pc_resource).
+struct LiveTex {
+    uint64_t end;
+    TexUpload* t;
+    ID3D12Resource* pc;
+    void* game;        // the game's resource object (ResourceData*) for a placed texture, else null
+    std::string key;   // g_texAt key for a texture made for views at an address
+};
+SRWLOCK g_liveLock = SRWLOCK_INIT;
+std::map<uint64_t, LiveTex>* g_live;  // by start address; starts are unique (one live texture each)
+volatile LONG64 g_evicted = 0, g_evictedBytes = 0;
+constexpr uint64_t kLiveReach = 256ull << 20;  // no texture's console memory is larger
+void retire_pc_resource(ID3D12Resource* r, uint64_t gameAddress, void* gameObject);  // d3d12.cpp
+void tex_at_forget(const std::string& key, ID3D12Resource* r);                       // below
+// Lets go of the live textures over [at, end) not named in the last two frames; false if one
+// that was named starts exactly at `at` (then the caller keeps it, as before).
+void evict_overlapping(uint64_t at, uint64_t end) {
+    const LONG64 frame = g_presents + 1;
+    std::vector<LiveTex> gone;
+    AcquireSRWLockExclusive(&g_liveLock);
+    if (!g_live) g_live = new std::map<uint64_t, LiveTex>;
+    auto it = g_live->lower_bound(at >= kLiveReach ? at - kLiveReach : 0);
+    while (it != g_live->end() && it->first < end) {
+        LiveTex& l = it->second;
+        const bool overlaps = l.end > at;
+        const bool dead = l.t && l.t->dead;
+        const bool inUse = l.t && l.t->namedAt + 2 >= frame;
+        if (dead) {
+            it = g_live->erase(it);
+            continue;
+        }
+        if (overlaps && !inUse) {
+            gone.push_back(std::move(l));
+            it = g_live->erase(it);
+            continue;
+        }
+        ++it;
+    }
+    ReleaseSRWLockExclusive(&g_liveLock);
+    for (LiveTex& l : gone) {
+        InterlockedIncrement64(&g_evicted);
+        InterlockedAdd64(&g_evictedBytes, (LONG64)(l.end - (l.t ? l.t->address : l.end)));
+        if (!l.key.empty()) tex_at_forget(l.key, l.pc);
+        retire_pc_resource(l.pc, l.t ? l.t->address : 0, l.game);
+    }
+}
+void live_add(uint64_t at, TexUpload* t, ID3D12Resource* pc, void* game, const std::string& key) {
+    if (!t || !t->tex.size) return;
+    t->namedAt = g_presents + 1;  // a new texture counts as in use for its first frames
+    AcquireSRWLockExclusive(&g_liveLock);
+    if (!g_live) g_live = new std::map<uint64_t, LiveTex>;
+    auto& slot = (*g_live)[at];  // one entry per start: a newer texture at the same start takes the slot
+    slot = LiveTex{at + t->tex.size, t, pc, game, key};
+    ReleaseSRWLockExclusive(&g_liveLock);
+}
+uint64_t console_bytes(const D3D12_RESOURCE_DESC& game) {
+    lh::xtex::Texture x;
+    return lh::console_texture(game, x) ? x.size : 0;
+}
+
 // device #70 (SRV at an address): a texture view of memory that holds no PC texture - memory in
 // no resource (the game's small default textures: 1x1 views at 4 KB steps), or inside a buffer
 // (a pool the game places textures in). It gets its own PC texture, made once per (address,
@@ -527,6 +598,7 @@ ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game
     ID3D12Resource* found = it == g_texAt.end() ? nullptr : it->second;
     ReleaseSRWLockShared(&g_texAtLock);
     if (found) return found;
+    if (const uint64_t bytes = console_bytes(game)) evict_overlapping(address, address + bytes);
     D3D12_RESOURCE_DESC pc = game;
     pc.Alignment = 0;
     pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & 0x7F & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
@@ -555,10 +627,22 @@ ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game
     tex_register(r, address, game);
     AcquireSRWLockExclusive(&g_texAtLock);
     auto ins = g_texAt.emplace(key, r);
-    if (!ins.second) {  // another thread made it first
-        r->Release();
-        r = ins.first->second;
-    }
+    const bool lost = !ins.second;  // another thread made it first
+    ID3D12Resource* mine = r;
+    if (lost) r = ins.first->second;
     ReleaseSRWLockExclusive(&g_texAtLock);
+    if (lost) {
+        tex_retire(mine);  // registered above: no upload may go into it
+        mine->Release();
+    } else {
+        live_add(address, tex_of(r), r, nullptr, key);
+    }
     return r;
+}
+// A texture made for views at an address leaves the cache once its memory holds another texture.
+void tex_at_forget(const std::string& key, ID3D12Resource* r) {
+    AcquireSRWLockExclusive(&g_texAtLock);
+    auto it = g_texAt.find(key);
+    if (it != g_texAt.end() && it->second == r) g_texAt.erase(it);
+    ReleaseSRWLockExclusive(&g_texAtLock);
 }

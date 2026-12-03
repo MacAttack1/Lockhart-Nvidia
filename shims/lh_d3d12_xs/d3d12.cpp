@@ -398,6 +398,7 @@ volatile LONG64 g_presents = 0;
 // CreatePlacedResourceX fallbacks (NOT SHARED): how many, and their GPU memory (made, not live).
 volatile LONG64 g_separateBytes = 0, g_separateCount = 0;
 extern volatile LONG64 g_texAtBytes;  // texture_upload.h
+extern volatile LONG64 g_evicted, g_evictedBytes;  // texture_upload.h
 void retire_tick(LONG64 frame);       // resource lifetimes (after the includes below)
 IDXGIAdapter1* adapter_for_luid(LUID luid);
 // Where the time goes (logged every 150 frames from Queue_PresentX): per submission, the constant
@@ -478,11 +479,11 @@ void report_video_memory(LONG64 k) {
             lastSep = (LONG64)g_separateCount;
             lh::log("video memory: %llu of %llu MB budget on the GPU%s, %llu MB in system memory; textures for views at an "
                     "address %lld MB, separate copies of placed resources %lld (%lld MB); put in system memory for want of "
-                    "room on the GPU: %lld (%lld MB)",
+                    "room on the GPU: %lld (%lld MB); let go when their memory held another texture: %lld (%lld MB)",
                     (unsigned long long)(local.CurrentUsage >> 20), (unsigned long long)(local.Budget >> 20),
                     local.CurrentUsage > local.Budget ? " (OVER BUDGET)" : "", (unsigned long long)(shared.CurrentUsage >> 20),
                     (long long)(g_texAtBytes >> 20), (long long)g_separateCount, (long long)(g_separateBytes >> 20),
-                    (long long)g_sysCopies, (long long)(g_sysCopyBytes >> 20));
+                    (long long)g_sysCopies, (long long)(g_sysCopyBytes >> 20), (long long)g_evicted, (long long)(g_evictedBytes >> 20));
         }
     }
 }
@@ -550,6 +551,11 @@ struct QueueData;
 void run_texture_uploads(QueueData* q, UINT n, void* const* lists);  // texture_upload.h
 void tex_register(ID3D12Resource* r, uint64_t address, const D3D12_RESOURCE_DESC& game);
 ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game);  // texture_upload.h
+struct TexUpload;
+TexUpload* tex_of(ID3D12Resource* r);                                                   // texture_upload.h
+void evict_overlapping(uint64_t at, uint64_t end);                                      // texture_upload.h
+void live_add(uint64_t at, TexUpload* t, ID3D12Resource* pc, void* game, const std::string& key);  // texture_upload.h
+uint64_t console_bytes(const D3D12_RESOURCE_DESC& game);                                // texture_upload.h
 // #35 ExecuteCommandLists2X(count, lists, token, flags)
 void WINAPI Queue_ExecuteCommandLists2X(void* self, UINT count, void* const* lists, uint64_t, UINT) {
     Queue_ExecuteCommandLists(self, count, lists);
@@ -1647,6 +1653,7 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
             segs.clear();
         }
     }
+    bool separateTexture = false;  // a sampled texture in separate memory: one of the live textures (texture_upload.h)
     if (why) {
         // Fallback so start-up can continue: a separate GPU resource. The game's writes to its
         // memory do NOT reach it yet - logged loudly so it can be fixed when it matters.
@@ -1662,6 +1669,9 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
         // read goes to system memory once the GPU's budget is used up (copy_heap).
         const bool gpuOnly = (cd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0;
+        separateTexture = !gpuOnly && cd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+        if (separateTexture)
+            if (const uint64_t bytes = console_bytes(*desc)) evict_overlapping(address, address + bytes);
         D3D12_HEAP_PROPERTIES hp = copy_heap(info.SizeInBytes, gpuOnly);
         D3D12_CLEAR_VALUE cv;
         hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_COMMON, host_clear(clear, cd, &cv),
@@ -1687,6 +1697,7 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->desc = *desc;
     d->realOffset = realOffset;
     d->segmented = !segs.empty();
+    if (separateTexture) live_add(address, tex_of(r), r, obj, std::string());
     if (!segs.empty()) {
         d->segCount = (UINT)segs.size();
         d->segs = new ID3D12Resource*[segs.size()];
@@ -3593,9 +3604,10 @@ ULONG WINAPI Resource_Release(void* self) {
             drop(d->segAt[i], d->segs[i]);
             r.res.push_back(d->segs[i]);
         }
-    } else if (d->real) {
-        if (d->xboxAddress) drop(d->xboxAddress, d->real);
-        r.res.push_back(d->real);
+    } else if (ID3D12Resource* real = (ID3D12Resource*)InterlockedExchangePointer((void* volatile*)&d->real, nullptr)) {
+        // (taken atomically: evict_overlapping may have let go of it already - then it is null)
+        if (d->xboxAddress) drop(d->xboxAddress, real);
+        r.res.push_back(real);
     }
     ReleaseSRWLockExclusive(&g_gpuLock);
     for (ID3D12Resource* x : r.res) {
@@ -3612,6 +3624,27 @@ ULONG WINAPI Resource_Release(void* self) {
     g_retired->push_back(std::move(r));
     ReleaseSRWLockExclusive(&g_retireLock);
     return 0;
+}
+// texture_upload.h evict_overlapping: a texture whose memory now holds another one goes too. For a
+// placed texture the game's object stays (the game never released it) but has no PC resource any
+// more: Lockhart's lookups no longer find it, and a later Release of it frees nothing.
+void retire_pc_resource(ID3D12Resource* r, uint64_t gameAddress, void* gameObject) {
+    if (gameObject && InterlockedCompareExchangePointer((void* volatile*)&res_of(gameObject)->real, nullptr, r) != r)
+        return;  // the game released it meanwhile (Resource_Release retires it)
+    if (gameAddress) {
+        AcquireSRWLockExclusive(&g_gpuLock);
+        auto it = g_gpuRanges.find(gameAddress);
+        if (it != g_gpuRanges.end() && it->second.res == r) g_gpuRanges.erase(it);
+        ReleaseSRWLockExclusive(&g_gpuLock);
+    }
+    tex_retire(r);
+    Retired x{};
+    x.res.push_back(r);
+    x.frame = g_presents;
+    AcquireSRWLockExclusive(&g_retireLock);
+    if (!g_retired) g_retired = new std::vector<Retired>;
+    g_retired->push_back(std::move(x));
+    ReleaseSRWLockExclusive(&g_retireLock);
 }
 // Queue_PresentX: what was let go two frames ago and before goes now.
 void retire_tick(LONG64 frame) {
@@ -4616,4 +4649,11 @@ extern "C" BOOL WINAPI lh_LockhartResourceTiling(const D3D12_RESOURCE_DESC* xdes
     if (count) *count = n;
     r->Release();
     return TRUE;
+}
+
+// For lh_ffx (amd_fidelityfx_loader_xbox): the FSR dispatch's stand-in, recorded on the game's list
+// (present_compose.h upscale_record).
+LH_EXPORT(lh_LockhartUpscale, "LockhartUpscale")
+extern "C" BOOL WINAPI lh_LockhartUpscale(void* gameList, void* color, void* output, UINT renderWidth, UINT renderHeight) {
+    return upscale_record(gameList, color, output, renderWidth, renderHeight) ? TRUE : FALSE;
 }
