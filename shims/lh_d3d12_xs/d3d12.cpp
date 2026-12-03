@@ -388,6 +388,17 @@ HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void* batchesIn, 
 // resource is copied to the game's window (present.h). Only what the PC GPU has drawn into it
 // shows: the game's draws are not executed yet, so for now that is an empty frame.
 volatile LONG64 g_presents = 0;
+// Where the time goes (logged every 150 frames from Queue_PresentX): per submission, the constant
+// buffer copies, the texture checks and uploads, the GPU's run of the lists and Lockhart's wait
+// for it, and the lists' deferred writes. Microseconds, summed since the last report.
+enum { kTimeCbv, kTimeTex, kTimeGpu, kTimeDeferred, kTimeSubmissions, kTimeSlots };
+volatile LONG64 g_time[kTimeSlots];
+inline LONG64 now_us() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (LONG64)(c.QuadPart * 1000000 / f.QuadPart);
+}
 void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource);
 void sample_texture(ID3D12CommandQueue* queue, ID3D12Resource* r, const char* label);  // present.h
 ID3D12Resource* census_rt(int i);                                                      // record.h
@@ -413,6 +424,22 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
     }
     if (frame) present_frame(data<QueueData>(self)->real, data<QueueData>(self)->desc, frame);
     view_probe_report();  // view_probe.h: once, after the probed lists ran
+    if (k % 150 == 0) {
+        // Frame time and Lockhart's share of it, since the last report (g_time).
+        static LONG64 lastAt = 0;
+        const LONG64 t = now_us();
+        LONG64 v[kTimeSlots];
+        for (int i = 0; i < kTimeSlots; i++) v[i] = InterlockedExchange64(&g_time[i], 0);
+        if (lastAt) {
+            const double frames = 150.0, ms = (t - lastAt) / 1000.0 / frames;
+            lh::log("time: %.1f ms a frame (%.1f fps) over the last 150 frames; per frame: %.1f submissions, constant buffer "
+                    "copies %.2f ms, texture checks and uploads %.2f ms, GPU run and wait %.2f ms, deferred writes %.2f ms "
+                    "(summed over all submitting threads)",
+                    ms, 1000.0 / ms, v[kTimeSubmissions] / frames, v[kTimeCbv] / 1000.0 / frames, v[kTimeTex] / 1000.0 / frames,
+                    v[kTimeGpu] / 1000.0 / frames, v[kTimeDeferred] / 1000.0 / frames);
+        }
+        lastAt = t;
+    }
     // Diagnostic: after frame 3000's census, what its render targets hold (record.h g_censusRt) and
     // the frame itself.
     if ((k == 3001 || k == census_sample_at()) && recording_on() && data<QueueData>(self)->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -608,14 +635,17 @@ bool safe_copy(uint64_t dst, uint64_t src, size_t n) {
 
 // queue #10 ExecuteCommandLists(count, lists) - unwrap to the real PC lists
 void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists) {
+    const LONG64 t0 = now_us();
     ID3D12CommandList* real[64];
     UINT n = count < 64 ? count : 64;
     for (UINT i = 0; i < n; i++) real[i] = (ID3D12CommandList*)real_of(lists[i]);
     QueueData* q = data<QueueData>(self);
     // The constant buffers the lists' tables name, as the game has them now (record.h).
     for (UINT i = 0; i < n; i++) run_cbv_copies(lists[i]);
+    const LONG64 t1 = now_us();
     // The game textures they sample, where the game's memory of them changed (texture_upload.h).
     run_texture_uploads(q, n, lists);
+    const LONG64 t2 = now_us();
     q->real->ExecuteCommandLists(n, real);
     // With the game's work on the GPU (record.h), its bottom-of-pipe writes below tell it that
     // work is finished - so it must be: wait for the submission first (VIctory waits for every
@@ -634,8 +664,15 @@ void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists
             report_removed("ExecuteCommandLists (after the GPU ran the game's work)");
         }
     }
+    const LONG64 t3 = now_us();
     // The lists' bottom-of-pipe writes and memory copies, in order (command_list.h).
     for (UINT i = 0; i < n; i++) run_deferred(lists[i]);
+    const LONG64 t4 = now_us();
+    InterlockedAdd64(&g_time[kTimeCbv], t1 - t0);
+    InterlockedAdd64(&g_time[kTimeTex], t2 - t1);
+    InterlockedAdd64(&g_time[kTimeGpu], t3 - t2);
+    InterlockedAdd64(&g_time[kTimeDeferred], t4 - t3);
+    InterlockedIncrement64(&g_time[kTimeSubmissions]);
 }
 
 // Frame pacing (Xbox-only, set up by the function at game+0x247ab10). The game turns the display

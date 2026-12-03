@@ -27,6 +27,7 @@ struct TexUpload {
     volatile LONG gpuWritten;
     volatile LONG logged;
     // census: what the last submission that named it found, and how often it was uploaded.
+    volatile LONG64 checkedAt;  // the frame (g_presents + 1) its memory was last checked in; 0 never
     volatile LONG last;  // 0 never named, 1 GPU-written, 2 nothing readable, 3 all zero, 4 unchanged, 5 uploaded, 6 upload failed
     volatile LONG uploads;
 };
@@ -314,6 +315,11 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
             t->last = 1;
             continue;
         }
+        // Once a frame: a texture named by many submissions of a frame (the menus name the same
+        // few in dozens) was sampled each time - 64 VirtualQuery calls a texture, the thread
+        // that submits spent its time there (both thread samples of a run at 1.2 fps).
+        const LONG64 frame = g_presents + 1;  // + 1: 0 is never checked
+        if (InterlockedExchange64(&t->checkedAt, frame) == frame) continue;
         uint64_t h = 0;
         bool zero = false;
         if (!tex_sample(t, &h, &zero)) {
