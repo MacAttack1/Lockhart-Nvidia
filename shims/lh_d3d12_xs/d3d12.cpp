@@ -122,7 +122,7 @@ bool safe_read_bytes(void* dst, const void* src, size_t n);
 std::vector<uint32_t> root_tables_of(void* wrappedRootSignature);
 ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, uint64_t* offset, const char** why);
 bool recording_on();                                                         // record.h
-void describe_hung_dispatch(const void* pc, UINT index);                     // record.h
+void describe_hung_op(const void* pc, char kind, UINT index);               // record.h
 void note_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r);  // record.h
 void record_report(LONG64 presents);                                        // record.h
 void copy_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE to, D3D12_CPU_DESCRIPTOR_HANDLE from);  // record.h
@@ -162,10 +162,15 @@ void report_removed(const char* where) {
                         n->pCommandQueueDebugNameA ? n->pCommandQueueDebugNameA : "(unnamed)", done, n->BreadcrumbCount);
                 if (n->pCommandHistory && done < n->BreadcrumbCount) {
                     lh::log("    stopped at operation #%u (D3D12_AUTO_BREADCRUMB_OP %d)", done, (int)n->pCommandHistory[done]);
-                    if (n->pCommandHistory[done] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH) {
-                        UINT index = 0;  // the dispatches before it in the same list
-                        for (UINT i = 0; i < done; i++) index += n->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
-                        describe_hung_dispatch(n->pCommandList, index);
+                    const D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[done];
+                    const char kind = op == D3D12_AUTO_BREADCRUMB_OP_DISPATCH                ? 'D'
+                                      : op == D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED        ? 'V'
+                                      : op == D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED ? 'I'
+                                                                                            : 0;
+                    if (kind) {
+                        UINT index = 0;  // the operations of that kind before it in the same list
+                        for (UINT i = 0; i < done; i++) index += n->pCommandHistory[i] == op;
+                        describe_hung_op(n->pCommandList, kind, index);
                     }
                 }
             }
@@ -1927,6 +1932,8 @@ uint32_t g_recStride[kRecords];
 uint64_t g_recAddr[kRecords];
 uint32_t g_recCbv[kRecords];  // constant buffer views: bytes from g_recAddr (record.h makes them per table)
 void* g_recTex[kRecords];     // views of game textures: their TexUpload (texture_upload.h)
+uint64_t g_recSlot[kRecords];  // the PC heap slot the record was first copied to (finish_record), or 0
+uint64_t g_recGame[kRecords];  // the game descriptor that slot shows (its tag says whether it still does)
 ID3D12Resource* g_recRes[kRecords];  // views of textures: the PC resource (census)
 
 // ---- the translated shaders' host tables (VIctory victory-shader emit/shader.rs) -----------
@@ -2126,6 +2133,8 @@ void finish_record() {
     g_recCbv[p.r] = p.cbv;
     g_recTex[p.r] = p.tex;
     g_recRes[p.r] = p.res;
+    g_recSlot[p.r] = p.realOk ? (uint64_t)p.realSlot.ptr : 0;
+    g_recGame[p.r] = p.game;
     D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)p.r * g_recInc)};
     if (p.realOk) {
         g_pcDevice->CopyDescriptorsSimple(1, p.realSlot, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

@@ -484,7 +484,7 @@ void evict_overlapping(uint64_t at, uint64_t end) {
         LiveTex& l = it->second;
         const bool overlaps = l.end > at;
         const bool dead = l.t && l.t->dead;
-        const bool inUse = l.t && l.t->namedAt + 2 >= frame;
+        const bool inUse = l.t && l.t->namedAt + 8 >= frame;
         if (dead) {
             it = g_live->erase(it);
             continue;

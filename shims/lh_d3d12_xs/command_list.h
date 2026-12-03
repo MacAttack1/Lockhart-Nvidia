@@ -48,9 +48,11 @@ struct ListState {
     std::vector<CbvCopy> cbvCopies;
     std::unordered_map<uint64_t, uint64_t> cbvByKey;  // record key -> ring position, this recording
     std::unordered_set<void*> textures;  // texture_upload.h: the game textures this list's tables name
-    // record.h: the dispatches recorded on the PC list, in order - a GPU hang names the PC list and
-    // how far it got (DRED), which says which of these ran too long (describe_hung_dispatch).
-    struct DispatchRec { void* pipeline; uint32_t x, y, z; };
+    // record.h: the draws and dispatches recorded on the PC list, in order - a GPU hang names the PC
+    // list and how far it got (DRED), which says which of these ran too long (describe_hung_op).
+    // kind: 'D' Dispatch, 'V' DrawInstanced, 'I' DrawIndexedInstanced; for draws x is the vertex or
+    // index count and y the instances. note: set for Lockhart's own work (the FSR stand-in).
+    struct DispatchRec { void* pipeline; uint32_t x, y, z; char kind; const char* note; };
     std::vector<DispatchRec> dispatchLog;
     // AllocateFromCommandAllocatorX blocks (VirtualAlloc), bump-allocated, kept across resets.
     std::vector<std::pair<uint8_t*, size_t>> blocks;

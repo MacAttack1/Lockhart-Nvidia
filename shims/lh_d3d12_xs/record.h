@@ -207,8 +207,44 @@ ID3D12Resource* view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h) {
 // Resources about to be released (retire_tick): no record, render target view or census sample
 // may name them afterwards.
 void forget_resources(const std::unordered_set<ID3D12Resource*>& gone) {
+    // Views of them become null views - in the record, in the PC heap slot it was first copied to
+    // (if the game's descriptor there still is that view) and in every table slot that shows it
+    // (the made caches). A view the game still names then reads zeros instead of freed memory
+    // (a texture let go because its memory held another one may still sit in a table).
+    std::unordered_set<uint32_t> views;
     for (UINT i = 0; i < kRecords; i++)
-        if (g_recRes[i] && gone.count(g_recRes[i])) g_recRes[i] = nullptr;
+        if (g_recRes[i] && gone.count(g_recRes[i])) {
+            g_recRes[i] = nullptr;
+            g_recTex[i] = nullptr;
+            views.insert(i);
+        }
+    if (!views.empty() && g_pcDevice) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC n{};
+        n.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        n.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        n.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        n.Texture2D.MipLevels = 1;
+        for (uint32_t r : views) {
+            const D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)};
+            g_pcDevice->CreateShaderResourceView(nullptr, &n, rec);
+            uint32_t gen = 0;
+            if (g_recSlot[r] && g_recGame[r] && peek_tag(g_recGame[r]) && read_tag(g_recGame[r], &gen) == r)
+                g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)g_recSlot[r]}, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        AcquireSRWLockShared(&g_heapTableLock);
+        for (auto& kv : g_heapsByCpu) {
+            HeapData* h = kv.second;
+            if (!h->made) continue;
+            for (uint64_t p = 0; p < h->desc.NumDescriptors; p++) {
+                const uint64_t k = h->made[p];
+                if (!k || !views.count((uint32_t)k)) continue;
+                g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(h->realCpuStart + p * h->increment)},
+                                                  {(SIZE_T)(g_recCpu + (uint64_t)(uint32_t)k * g_recInc)},
+                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+        }
+        ReleaseSRWLockShared(&g_heapTableLock);
+    }
     for (int i = 0; i < 8; i++)
         if (ID3D12Resource* c = g_censusRt[i]; c && gone.count(c)) g_censusRt[i] = nullptr;
     AcquireSRWLockExclusive(&g_viewResLock);
@@ -909,6 +945,15 @@ bool prepare(void* self, bool compute, bool mesh = false) {
     }
     return true;
 }
+// Notes a draw or dispatch the PC list now holds, for describe_hung_op.
+void log_op(void* self, ListState* s, char kind, uint32_t x, uint32_t y, uint32_t z, const char* note = nullptr) {
+    if (s->dispatchLog.empty()) {
+        AcquireSRWLockExclusive(&g_listByPcLock);
+        g_listByPc[rl(self)] = s;
+        ReleaseSRWLockExclusive(&g_listByPcLock);
+    }
+    s->dispatchLog.push_back({note ? nullptr : s->pipeline, x, y, z, kind, note});
+}
 void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i0) {
     ListState* s = list_state(self);
     s->draws++;
@@ -920,6 +965,7 @@ void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i
     if (!prepare(self, false)) return;
     rl(self)->DrawInstanced(verts, inst, v0, i0);
     rec(kDraws);
+    log_op(self, s, 'V', verts, inst, 0);
 }
 void WINAPI Rec_DrawIndexedInstanced(void* self, UINT idx, UINT inst, UINT start, INT base, UINT i0) {
     ListState* s = list_state(self);
@@ -933,6 +979,7 @@ void WINAPI Rec_DrawIndexedInstanced(void* self, UINT idx, UINT inst, UINT start
     if (!prepare(self, false)) return;
     rl(self)->DrawIndexedInstanced(idx, inst, start, base, i0);
     rec(kDraws);
+    log_op(self, s, 'I', idx, inst, 0);
 }
 void WINAPI Rec_Dispatch(void* self, UINT x, UINT y, UINT z) {
     list_state(self)->dispatches++;
@@ -944,27 +991,36 @@ void WINAPI Rec_Dispatch(void* self, UINT x, UINT y, UINT z) {
     if (!x || !y || !z || !prepare(self, true)) return;
     rl(self)->Dispatch(x, y, z);
     rec(kDispatches);
-    ListState* s = list_state(self);
-    if (s->dispatchLog.empty()) {
-        AcquireSRWLockExclusive(&g_listByPcLock);
-        g_listByPc[rl(self)] = s;
-        ReleaseSRWLockExclusive(&g_listByPcLock);
-    }
-    s->dispatchLog.push_back({s->pipeline, x, y, z});
+    log_op(self, list_state(self), 'D', x, y, z);
 }
-// A GPU hang (report_removed): DRED says the PC list `pc` stopped at its dispatch number `index`
-// (counted from 0 among its dispatches). Which pipeline that was, with its shaders' file names.
-void describe_hung_dispatch(const void* pc, UINT index) {
+// A GPU hang (report_removed): DRED says the PC list `pc` stopped at its operation of `kind`
+// number `index` (counted from 0 among that kind). Which pipeline that was, with its shaders' file names.
+void describe_hung_op(const void* pc, char kind, UINT index) {
+    const char* what = kind == 'D' ? "dispatch" : kind == 'V' ? "draw" : "indexed draw";
     AcquireSRWLockShared(&g_listByPcLock);
     auto it = g_listByPc.find(pc);
     ListState* s = it == g_listByPc.end() ? nullptr : it->second;
     ReleaseSRWLockShared(&g_listByPcLock);
-    if (!s || index >= s->dispatchLog.size()) {
-        lh::log("    (dispatch #%u of this list: not one Lockhart recorded)", index);
+    const ListState::DispatchRec* found = nullptr;
+    UINT seen = 0, total = 0;
+    if (s)
+        for (const ListState::DispatchRec& d : s->dispatchLog) {
+            if (d.kind != kind) continue;
+            if (seen++ == index) found = &d;
+            total++;
+        }
+    if (!found) {
+        lh::log("    (%s #%u of this list: not one Lockhart recorded - %s)", what, index,
+                s ? "the list has fewer" : "a list of Lockhart's own, or one it did not log");
         return;
     }
-    const ListState::DispatchRec& d = s->dispatchLog[index];
-    lh::log("    that is dispatch #%u of the list: %ux%ux%u groups, pipeline %p", index, d.x, d.y, d.z, d.pipeline);
+    const ListState::DispatchRec& d = *found;
+    if (kind == 'D')
+        lh::log("    that is dispatch #%u of %u in the list: %ux%ux%u groups, pipeline %p%s%s", index, total, d.x, d.y, d.z, d.pipeline,
+                d.note ? " - " : "", d.note ? d.note : "");
+    else
+        lh::log("    that is %s #%u of %u in the list: %u %s x %u instances, pipeline %p", what, index, total, d.x,
+                kind == 'V' ? "vertices" : "indices", d.y, d.pipeline);
     const TranslatedPipeline* tp = d.pipeline ? translated_pipeline(d.pipeline) : nullptr;
     if (!tp) return;
     AcquireSRWLockShared(&g_txLock);

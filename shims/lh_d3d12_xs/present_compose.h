@@ -202,6 +202,9 @@ bool compose_record(ID3D12GraphicsCommandList* L, ID3D12Resource* bb, DXGI_FORMA
 struct Upscaler {
     ID3D12RootSignature* root = nullptr;
     ID3D12PipelineState* pso = nullptr;
+    ID3D12PipelineState* packPso = nullptr;  // writes packed texels into `staging` (outputs with no UAV)
+    ID3D12Resource* staging = nullptr;       // raw UAV buffer copied into such an output
+    UINT64 stagingBytes = 0;
     ID3D12DescriptorHeap* heap = nullptr;  // a ring of SRV/UAV pairs; the GPU is done with old ones (every submission is waited for)
     UINT inc = 0, next = 0;
     bool broken = false;
@@ -225,10 +228,57 @@ bool upscale_ready() {
         "    float2 uv = (float2(id.xy) + 0.5) / float2(c.ow, c.oh) * float2(c.rw, c.rh) / float2(tw, th);\n"
         "    o[id.xy] = t.SampleLevel(s, uv, 0);\n"
         "}\n";
+    // The game's output may have no UAV (or render target) on PC: its format can be one PC cannot
+    // store to from a shader (R9G9B9E5 on the user's run). This variant packs each texel itself
+    // into a raw buffer laid out as the output's footprint, which a copy then puts into the output.
+    const char* packHlsl =
+        "struct C { uint src; uint dst; uint rw; uint rh; uint ow; uint oh; uint fmt; uint pitch; };\n"
+        "ConstantBuffer<C> c : register(b0);\n"
+        "SamplerState s : register(s0);\n"
+        "uint un(float v, float m) { return (uint)round(saturate(v) * m); }\n"
+        "float3 srgb(float3 l) { l = saturate(l); return lerp(1.055 * pow(l, 1.0 / 2.4) - 0.055, l * 12.92, step(l, 0.0031308)); }\n"
+        "uint rgb9e5(float3 v) {\n"
+        "    const float mx = 65408.0;\n"
+        "    v = clamp(v, 0.0, mx);\n"
+        "    float m = max(v.r, max(v.g, v.b));\n"
+        "    int e = max(-16, (int)floor(log2(max(m, 1e-30)))) + 1 + 15;\n"
+        "    float d = exp2((float)(e - 15 - 9));\n"
+        "    if ((uint)floor(m / d + 0.5) == 512) { d *= 2.0; e += 1; }\n"
+        "    uint3 q = (uint3)floor(v / d + 0.5);\n"
+        "    return q.r | (q.g << 9) | (q.b << 18) | ((uint)e << 27);\n"
+        "}\n"
+        "[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+        "    if (id.x >= c.ow || id.y >= c.oh) return;\n"
+        "    Texture2D<float4> t = ResourceDescriptorHeap[c.src];\n"
+        "    RWByteAddressBuffer o = ResourceDescriptorHeap[c.dst];\n"
+        "    uint tw, th;\n"
+        "    t.GetDimensions(tw, th);\n"
+        "    float2 uv = (float2(id.xy) + 0.5) / float2(c.ow, c.oh) * float2(c.rw, c.rh) / float2(tw, th);\n"
+        "    float4 v = t.SampleLevel(s, uv, 0);\n"
+        "    uint at = id.y * c.pitch;\n"
+        "    if (c.fmt == 10) {\n"
+        "        uint4 h = f32tof16(v);\n"
+        "        o.Store2(at + id.x * 8, uint2(h.x | (h.y << 16), h.z | (h.w << 16)));\n"
+        "        return;\n"
+        "    }\n"
+        "    uint w = 0;\n"
+        "    if (c.fmt == 67) w = rgb9e5(v.rgb);\n"
+        "    else if (c.fmt == 26) { uint3 h = f32tof16(max(v.rgb, 0.0)); w = ((h.x >> 4) & 0x7FF) | (((h.y >> 4) & 0x7FF) << 11) | (((h.z >> 5) & 0x3FF) << 22); }\n"
+        "    else if (c.fmt == 24) w = un(v.r, 1023) | (un(v.g, 1023) << 10) | (un(v.b, 1023) << 20) | (un(v.a, 3) << 30);\n"
+        "    else {\n"
+        "        if (c.fmt == 29 || c.fmt == 91) v.rgb = srgb(v.rgb);\n"
+        "        if (c.fmt == 87 || c.fmt == 91) v = v.bgra;\n"
+        "        w = un(v.r, 255) | (un(v.g, 255) << 8) | (un(v.b, 255) << 16) | (un(v.a, 255) << 24);\n"
+        "    }\n"
+        "    o.Store(at + id.x * 4, w);\n"
+        "}\n";
     std::string why;
     AcquireSRWLockExclusive(&g_rectLock);
     const std::vector<uint8_t> cs = rect_compile(hlsl, 6, &why, "cs");
+    std::string packWhy;
+    const std::vector<uint8_t> packCs = rect_compile(packHlsl, 6, &packWhy, "cs");
     ReleaseSRWLockExclusive(&g_rectLock);
+    if (packCs.empty()) lh::log("FidelityFX stand-in: packing shader not compiled (%s)", packWhy.c_str());
     if (cs.empty()) {
         lh::log("FidelityFX stand-in: upscale shader not compiled (%s) - the scene stays black", why.c_str());
         u.broken = true;
@@ -236,7 +286,7 @@ bool upscale_ready() {
     }
     D3D12_ROOT_PARAMETER1 p{};
     p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p.Constants = {0, 0, 6};
+    p.Constants = {0, 0, 8};
     p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_STATIC_SAMPLER_DESC sd{};
     sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -264,6 +314,15 @@ bool upscale_ready() {
     pd.pRootSignature = u.root;
     pd.CS = {cs.data(), cs.size()};
     if (SUCCEEDED(hr)) hr = g_pcDevice->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&u.pso);
+    if (SUCCEEDED(hr) && !packCs.empty()) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pk = pd;
+        pk.CS = {packCs.data(), packCs.size()};
+        const HRESULT ph = g_pcDevice->CreateComputePipelineState(&pk, __uuidof(ID3D12PipelineState), (void**)&u.packPso);
+        if (FAILED(ph)) {
+            lh::log("FidelityFX stand-in: packing pipeline not made (0x%08lX)", (unsigned long)ph);
+            u.packPso = nullptr;
+        }
+    }
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.NumDescriptors = kUpscaleSlots * 2;
@@ -280,6 +339,20 @@ bool upscale_ready() {
     lh::log("FidelityFX stand-in: bilinear upscale ready (AMD's FSR is not wired in yet)");
     return true;
 }
+// Output formats the packing shader writes (DXGI numbers): R16G16B16A16_FLOAT, R10G10B10A2_UNORM,
+// R11G11B10_FLOAT, R8G8B8A8_UNORM(_SRGB), R9G9B9E5_SHAREDEXP, B8G8R8A8_UNORM(_SRGB).
+bool u_packable(UINT f) { return f == 10 || f == 24 || f == 26 || f == 28 || f == 29 || f == 67 || f == 87 || f == 91; }
+// A staging buffer that was outgrown: let go after the frames in flight (as retired resources are).
+void retire_staging(ID3D12Resource* r) {
+    static std::vector<std::pair<uint64_t, ID3D12Resource*>> old;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lock);
+    for (size_t i = 0; i < old.size();)
+        if (old[i].first + 3 <= (uint64_t)g_presents) { old[i].second->Release(); old[i] = old.back(); old.pop_back(); }
+        else i++;
+    old.push_back({(uint64_t)g_presents, r});
+    ReleaseSRWLockExclusive(&lock);
+}
 // Records the upscale of `color` (its top-left rw x rh) into all of `output` on the game's list.
 bool upscale_record(void* gameList, void* gameColor, void* gameOutput, UINT rw, UINT rh) {
     if (!gameList || !upscale_ready()) return false;
@@ -291,14 +364,46 @@ bool upscale_record(void* gameList, void* gameColor, void* gameOutput, UINT rw, 
         return false;
     }
     const D3D12_RESOURCE_DESC sd = src->GetDesc(), dd = dst->GetDesc();
+    // Without a UAV on the output the texels are packed into a buffer and copied in (see packHlsl).
+    const bool direct = (dd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    const UINT bpp = dd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+    const bool packable = u_packable((UINT)dd.Format);
     if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        !(dd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || sd.SampleDesc.Count > 1) {
+        (!direct && (!packable || !g_upscale.packPso || dd.MipLevels > 1 || dd.DepthOrArraySize > 1)) ||
+        sd.SampleDesc.Count > 1 || dd.SampleDesc.Count > 1) {
         if (InterlockedIncrement(&told) <= 4)
             lh::log("FidelityFX stand-in: colour %llux%u (format %d) -> output %llux%u (format %d, flags 0x%x) cannot be done here",
                     sd.Width, sd.Height, (int)sd.Format, dd.Width, dd.Height, (int)dd.Format, (unsigned)dd.Flags);
         return false;
     }
     Upscaler& u = g_upscale;
+    const UINT ow = (UINT)dd.Width, oh = dd.Height;
+    const UINT pitch = (ow * bpp + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+    if (!direct && u.stagingBytes < (UINT64)pitch * oh) {
+        // Grown only; the old buffer is let go once the GPU is done (every submission is waited for).
+        if (u.staging) retire_staging(u.staging);
+        u.staging = nullptr;
+        u.stagingBytes = 0;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = (UINT64)pitch * oh;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        const HRESULT hr = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                               __uuidof(ID3D12Resource), (void**)&u.staging);
+        if (FAILED(hr)) {
+            u.staging = nullptr;
+            lh::log("FidelityFX stand-in: staging buffer of %llu bytes not made (0x%08lX)", bd.Width, (unsigned long)hr);
+            return false;
+        }
+        u.stagingBytes = bd.Width;
+    }
     const UINT slot = (UINT)(InterlockedIncrement((volatile LONG*)&u.next) % kUpscaleSlots) * 2;
     D3D12_CPU_DESCRIPTOR_HANDLE h = u.heap->GetCPUDescriptorHandleForHeapStart();
     h.ptr += (SIZE_T)slot * u.inc;
@@ -310,26 +415,59 @@ bool upscale_record(void* gameList, void* gameColor, void* gameOutput, UINT rw, 
     g_pcDevice->CreateShaderResourceView(src, &sv, h);
     h.ptr += u.inc;
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-    uv.Format = (DXGI_FORMAT)host_view_format(dst, (UINT)dd.Format, 'U');
-    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    g_pcDevice->CreateUnorderedAccessView(dst, nullptr, &uv, h);
+    if (direct) {
+        uv.Format = (DXGI_FORMAT)host_view_format(dst, (UINT)dd.Format, 'U');
+        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        g_pcDevice->CreateUnorderedAccessView(dst, nullptr, &uv, h);
+    } else {
+        uv.Format = DXGI_FORMAT_R32_TYPELESS;
+        uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uv.Buffer.NumElements = (UINT)(u.stagingBytes / 4);
+        uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        g_pcDevice->CreateUnorderedAccessView(u.staging, nullptr, &uv, h);
+    }
     ListState* s = list_state(gameList);
     ID3D12GraphicsCommandList* L = rl(gameList);
     move_to(s, L, src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    move_to(s, L, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto barrier = [&](D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+        D3D12_RESOURCE_BARRIER rb{};
+        rb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        rb.Transition.pResource = u.staging;
+        rb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        rb.Transition.StateBefore = a;
+        rb.Transition.StateAfter = b;
+        L->ResourceBarrier(1, &rb);
+    };
+    if (direct) move_to(s, L, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    else barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     L->SetDescriptorHeaps(1, &u.heap);
     L->SetComputeRootSignature(u.root);
-    L->SetPipelineState(u.pso);
-    const UINT ow = (UINT)dd.Width, oh = dd.Height;
-    const uint32_t k[6] = {slot, slot + 1, rw ? rw : (UINT)sd.Width, rh ? rh : sd.Height, ow, oh};
-    L->SetComputeRoot32BitConstants(0, 6, k, 0);
+    L->SetPipelineState(direct ? u.pso : u.packPso);
+    const uint32_t k[8] = {slot, slot + 1, rw ? rw : (UINT)sd.Width, rh ? rh : sd.Height, ow, oh, (UINT)dd.Format, pitch};
+    L->SetComputeRoot32BitConstants(0, 8, k, 0);
     L->Dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+    log_op(gameList, s, 'D', (ow + 7) / 8, (oh + 7) / 8, 1, "Lockhart's FidelityFX stand-in");
+    if (!direct) {
+        barrier(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        move_to(s, L, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = dst;
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.SubresourceIndex = 0;
+        from.pResource = u.staging;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint.Offset = 0;
+        from.PlacedFootprint.Footprint = {dd.Format, ow, oh, 1, pitch};
+        L->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    }
     // The game's own heaps, root signatures and pipeline go back on at its next draw or dispatch.
     s->boundHeaps[0] = s->boundHeaps[1] = nullptr;
     s->boundRoot[0] = s->boundRoot[1] = nullptr;
     s->boundPso = nullptr;
     static volatile LONG done = 0;
     if (InterlockedIncrement(&done) <= 2)
-        lh::log("FidelityFX stand-in: upscaled %ux%u of a %llux%u colour into %ux%u", k[2], k[3], sd.Width, sd.Height, ow, oh);
+        lh::log("FidelityFX stand-in: upscaled %ux%u of a %llux%u colour into %ux%u (format %d, %s)", k[2], k[3], sd.Width, sd.Height,
+                ow, oh, (int)dd.Format, direct ? "written directly" : "packed and copied");
     return true;
 }
