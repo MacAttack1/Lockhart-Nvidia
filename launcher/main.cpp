@@ -229,7 +229,8 @@ static int check_environment(const std::wstring& game) {
 }
 
 // ------------------------------------------------------------------ icon
-// The game's own logo from the dump (xbs_logo_*.png beside the exe) as an icon: 256, 64, 48, 32
+// lockhart_logo.png if the user put one in the game folder (or beside lockhart.exe), else the
+// game's own logo from the dump (xbs_logo_*.png beside the exe), as an icon: 256, 64, 48, 32
 // and 16 pixels, each a PNG (Windows reads PNG icon images). Written to the game folder (the
 // game window's icon) and beside lockhart.exe (the next build puts it on the exe). Nothing of
 // the game's is committed or shipped: the icon is made on this PC from the user's own dump.
@@ -270,12 +271,13 @@ static bool png_scaled(IWICImagingFactory* f, IWICBitmapSource* src, UINT size, 
     return ok && !out.empty();
 }
 static void make_icon(const std::wstring& game) {
+    // A picture of the user's own choosing first: lockhart_logo.png (PNG, transparent background
+    // welcome) in the game folder or beside lockhart.exe; else the dump's store logo.
     std::wstring logo;
+    for (const std::wstring& at : {join(game, L"lockhart_logo.png"), join(exe_dir(), L"lockhart_logo.png")})
+        if (logo.empty() && exists(at)) logo = at;
     for (const wchar_t* name : {L"xbs_logo_480.png", L"xbs_logo_store.png", L"xbs_logo_150.png", L"xbs_logo_44.png"})
-        if (exists(join(game, name))) {
-            logo = join(game, name);
-            break;
-        }
+        if (logo.empty() && exists(join(game, name))) logo = join(game, name);
     if (logo.empty()) {
         wprintf(L"  note     no xbs_logo_*.png in the game folder - Lockhart keeps its plain icon\n");
         return;
