@@ -80,8 +80,8 @@ const char* res_text(ID3D12Resource* r, char* buf, size_t n) {
     snprintf(buf, n, "%llux%u fmt %d", (unsigned long long)d.Width, d.Height, (int)d.Format);
     return buf;
 }
-void census(ListState* s, const char* what, const char* extra) {
-    if (g_census <= 0 || InterlockedDecrement(&g_census) < 0) return;
+bool census(ListState* s, const char* what, const char* extra) {
+    if (g_census <= 0 || InterlockedDecrement(&g_census) < 0) return false;
     const TranslatedPipeline* tp = s->pipeline ? translated_pipeline(s->pipeline) : nullptr;
     char a[64], b[64];
     lh::log("census: %s pso %p (%s%s) topo %u | %u RTs, rt0 %s %p%s, depth %s, viewport %.0f,%.0f %.0fx%.0f depth %.2f-%.2f, "
@@ -90,6 +90,7 @@ void census(ListState* s, const char* what, const char* extra) {
             res_text(s->rt0, a, sizeof(a)), (void*)s->rt0, s->rt0 && s->rt0 == g_presented ? " (the presented one)" : "",
             res_text(s->ds, b, sizeof(b)), s->vp0.TopLeftX, s->vp0.TopLeftY, s->vp0.Width, s->vp0.Height, s->vp0.MinDepth,
             s->vp0.MaxDepth, s->sc0.left, s->sc0.top, s->sc0.right, s->sc0.bottom, extra);
+    return true;
 }
 
 // ---- shared helpers ------------------------------------------------------------------------
@@ -459,6 +460,46 @@ uint32_t user_word(ListState* s, const TranslatedPipeline* tp, const RootArgs& a
         }
     }
 }
+// Census detail for one draw: what each stage is given - its user-data words (with where each
+// comes from) and its root views (the game's address, the PC address it became, and the first
+// bytes the game has there).
+void census_detail(ListState* s, bool compute) {
+    const TranslatedPipeline* tp = s->pipeline ? translated_pipeline(s->pipeline) : nullptr;
+    if (!tp) return;
+    const RootArgs& a = compute ? s->compute : s->graphics;
+    static const char* const kRoot[] = {"constants", "descriptor", "table", "imm-sampler", "res-heap", "smp-heap"};
+    for (const StageBinding& b : tp->stages) {
+        if (!b.shader) continue;
+        lh::log("census:   stage %u: %u user-data dwords, %zu root views", (unsigned)b.shader->stage, b.userDataDwords, b.views.size());
+        for (const lh::vsh::UserData& u : b.shader->userData) {
+            const uint32_t v = user_word(s, tp, a, u);
+            char where[48];
+            if (u.root < 6) snprintf(where, sizeof(where), "%s p%u d%u", kRoot[u.root], u.slot, u.dword);
+            else snprintf(where, sizeof(where), "host 0x%x p%u d%u", u.root - lh::vsh::OtherBase, u.slot, u.dword);
+            const uint64_t raw = u.slot < 64 ? (u.root == lh::vsh::Table ? a.tables[u.slot] : a.views[u.slot]) : 0;
+            lh::log("census:     ud[%u] = 0x%08x  (%s; game handle/address 0x%llx)", u.index, v, where, (unsigned long long)raw);
+            HeapData* h = s->viewHeap;
+            if (u.root == lh::vsh::Table && h && h->gpuStart && raw - h->gpuStart < (uint64_t)h->gameCount * h->increment) {
+                const uint64_t at = h->cpuStart + (raw - h->gpuStart);  // the game's descriptor bytes
+                uint32_t d[8] = {};
+                const bool ok = safe_read_bytes(d, (const void*)at, sizeof(d));
+                lh::log("census:       table descriptor 0 %s: %08x %08x %08x %08x %08x %08x %08x %08x%s", ok ? "" : "(unreadable)", d[0],
+                        d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[0] == 0x3156484C ? " (Lockhart record tag)" : "");
+            }
+        }
+        for (const StageBinding::View& v : b.views) {
+            const uint64_t game = v.slot < 64 && !is_host_view(v.slot, v.kind == 2) ? a.views[v.slot] : 0;
+            const uint64_t pc = game ? pc_gpu_address(game) : 0;
+            uint32_t w[8] = {};
+            const bool readable = game && safe_read_bytes(w, (const void*)game, sizeof(w));
+            lh::log("census:     view p%u %s slot %u: game 0x%llx -> PC 0x%llx%s | game bytes %s %08x %08x %08x %08x %08x %08x %08x %08x",
+                    v.param, v.kind == 0 ? "CBV" : v.kind == 1 ? "SRV" : "UAV", v.slot, (unsigned long long)game,
+                    (unsigned long long)pc, is_host_view(v.slot, v.kind == 2) ? " (host's)" : "", readable ? "" : "(unreadable)",
+                    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        }
+    }
+}
+
 // Sets pipeline, root signature, heaps, user data and root views. False: do not draw.
 bool prepare(void* self, bool compute, bool mesh = false) {
     ListState* s = list_state(self);
@@ -537,7 +578,7 @@ void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i
     {
         char e[64];
         snprintf(e, sizeof(e), "DrawInstanced %u vertices x %u", verts, inst);
-        census(s, "draw", e);
+        if (census(s, "draw", e)) census_detail(s, false);
     }
     if (!prepare(self, false)) return;
     rl(self)->DrawInstanced(verts, inst, v0, i0);
@@ -549,7 +590,7 @@ void WINAPI Rec_DrawIndexedInstanced(void* self, UINT idx, UINT inst, UINT start
     {
         char e[64];
         snprintf(e, sizeof(e), "DrawIndexedInstanced %u indices x %u%s", idx, inst, s->indexOk ? "" : " (no index buffer)");
-        census(s, "draw", e);
+        if (census(s, "draw", e)) census_detail(s, false);
     }
     if (!s->indexOk) { rec(kSkipIndexBuffer); return; }
     if (!prepare(self, false)) return;
