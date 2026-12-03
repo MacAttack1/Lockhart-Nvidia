@@ -22,7 +22,7 @@
 //   +0x20 source: file object or memory pointer
 //   +0x28 file offset (u64)          +0x30 source size (u32)   +0x34 size between zlib and BCPack
 //
-// Requests are carried out immediately and synchronously on the calling thread. Every slot not
+// Requests wait in their queue and run in order, synchronously, when the game calls Submit. Every slot not
 // listed here stays a probe: it logs the method number and caller and stops, so nothing is
 // silently guessed.
 #include "stub_runtime.h"
@@ -79,11 +79,20 @@ struct StatusData {
     uint32_t capacity;
     StatusEntry* entries;
 };
+// What a queue holds between Enqueue* and Submit, in order.
+struct Command {
+    enum Kind { Read, Status, Signal } kind;
+    Request request;  // Read
+    void* target;     // Status: the status array; Signal: the fence
+    uint64_t value;   // Status: the entry index; Signal: the value
+};
 struct QueueData {
-    SRWLOCK lock;
-    HRESULT pending;  // first error since the last EnqueueStatus
+    SRWLOCK lock;      // guards commands and pending
+    SRWLOCK running;   // one Submit runs at a time, in order
+    HRESULT pending;   // first error since the last status
     HANDLE errorEvent;
     char name[64];
+    std::vector<Command>* commands;
 };
 
 template <class T> T* data(void* self) { return (T*)lh::probe_data(self); }
@@ -260,8 +269,10 @@ HRESULT process(const Request& r) {
         if (!write_pages()) return fail(r, E_NOTIMPL, "xmem.dll has no LockhartWritePages");
         const uint64_t within = r.reserved10 & 0xFFFF;
         const uint64_t* list = (const uint64_t*)r.dest;
-        int w = write_pages()(list, within, out, outLen);
-        for (int waited = 0; w == 0 && waited < 1500; waited++) {
+        bool zero = false;
+        for (uint64_t pg = within / 0x10000; pg < (within + outLen + 0xFFFF) / 0x10000; pg++) zero |= list[pg] == 0;
+        int w = zero ? 0 : write_pages()(list, within, out, outLen);
+        for (int waited = 0; w == 0 && !zero && waited < 1500; waited++) {
             Sleep(1);
             w = write_pages()(list, within, out, outLen);
         }
@@ -280,38 +291,75 @@ HRESULT process(const Request& r) {
 }
 
 // ------------------------------------------------------------------ queue
-void WINAPI Queue_EnqueueRequest(void* self, const Request* r) {
+// Requests, statuses and signals wait in the queue until Submit, then run in order on the
+// submitting thread. The game fills in the page lists of a batch only after enqueueing all of it,
+// in its own submit just before ours (VIctory's dstorage notes: image +0xe88f0), so a request run
+// at enqueue time saw lists of page 0 - and blocked the game's streaming thread until its
+// watchdog ended the game (int3-free fatal at game+0x258b000 from the thread at game+0x2215a80).
+void queue_push(void* self, const Command& c) {
     QueueData* q = data<QueueData>(self);
+    AcquireSRWLockExclusive(&q->lock);
+    q->commands->push_back(c);
+    ReleaseSRWLockExclusive(&q->lock);
+}
+void WINAPI Queue_EnqueueRequest(void* self, const Request* r) {
     if (!r) return;
-    HRESULT hr = process(*r);
-    if (FAILED(hr)) {
-        AcquireSRWLockExclusive(&q->lock);
-        if (SUCCEEDED(q->pending)) q->pending = hr;
-        ReleaseSRWLockExclusive(&q->lock);
-        if (q->errorEvent) SetEvent(q->errorEvent);
-    }
+    queue_push(self, Command{Command::Read, *r, nullptr, 0});
 }
 void WINAPI Queue_EnqueueStatus(void* self, void* statusArray, uint32_t index) {
-    QueueData* q = data<QueueData>(self);
     if (!statusArray) return;
     StatusData* s = data<StatusData>(statusArray);
     if (index >= s->capacity) return;
-    AcquireSRWLockExclusive(&q->lock);
-    s->entries[index].hr = q->pending;
-    q->pending = S_OK;
-    ReleaseSRWLockExclusive(&q->lock);
-    InterlockedExchange(&s->entries[index].complete, 1);
+    InterlockedExchange(&s->entries[index].complete, 0);  // pending until its turn comes
+    queue_push(self, Command{Command::Status, {}, statusArray, index});
 }
-// Requests run synchronously, so by the time a signal is enqueued everything before it is done:
-// signal the fence right away through its own Signal method (ID3D12Fence slot 10, implemented
-// by the d3d12_xs replacement).
-void WINAPI Queue_EnqueueSignal(void*, void* fence, uint64_t value) {
+void WINAPI Queue_EnqueueSignal(void* self, void* fence, uint64_t value) {
     if (!fence) return;
-    typedef HRESULT(WINAPI * SignalFn)(void*, uint64_t);
-    ((SignalFn)(*(void***)fence)[10])(fence, value);
+    queue_push(self, Command{Command::Signal, {}, fence, value});
 }
-void WINAPI Queue_Submit(void*) {}  // requests already ran when they were enqueued
-void WINAPI Queue_CancelRequestsWithTag(void*, uint64_t, uint64_t) {}
+void WINAPI Queue_Submit(void* self) {
+    QueueData* q = data<QueueData>(self);
+    AcquireSRWLockExclusive(&q->running);
+    std::vector<Command> batch;
+    AcquireSRWLockExclusive(&q->lock);
+    batch.swap(*q->commands);
+    ReleaseSRWLockExclusive(&q->lock);
+    for (const Command& c : batch) {
+        if (c.kind == Command::Read) {
+            const HRESULT hr = process(c.request);
+            if (FAILED(hr)) {
+                AcquireSRWLockExclusive(&q->lock);
+                if (SUCCEEDED(q->pending)) q->pending = hr;
+                ReleaseSRWLockExclusive(&q->lock);
+                if (q->errorEvent) SetEvent(q->errorEvent);
+            }
+        } else if (c.kind == Command::Status) {
+            StatusData* s = data<StatusData>(c.target);
+            AcquireSRWLockExclusive(&q->lock);
+            s->entries[c.value].hr = q->pending;
+            q->pending = S_OK;
+            ReleaseSRWLockExclusive(&q->lock);
+            InterlockedExchange(&s->entries[c.value].complete, 1);
+        } else {
+            // Through the fence's own Signal (ID3D12Fence slot 10, implemented by d3d12_xs).
+            typedef HRESULT(WINAPI * SignalFn)(void*, uint64_t);
+            ((SignalFn)(*(void***)c.target)[10])(c.target, c.value);
+        }
+    }
+    ReleaseSRWLockExclusive(&q->running);
+}
+// Drops waiting requests whose tag matches (tag & mask == value).
+void WINAPI Queue_CancelRequestsWithTag(void* self, uint64_t mask, uint64_t value) {
+    QueueData* q = data<QueueData>(self);
+    AcquireSRWLockExclusive(&q->lock);
+    std::vector<Command>& v = *q->commands;
+    size_t kept = 0;
+    for (size_t i = 0; i < v.size(); i++)
+        if (!(v[i].kind == Command::Read && (v[i].request.reserved38 & mask) == value)) v[kept++] = v[i];
+    v.resize(kept);
+    ReleaseSRWLockExclusive(&q->lock);
+}
+
 void WINAPI Queue_Close(void* self) {
     lh::log("dstorage queue \"%s\" closed (%lld requests, %lld MB read so far)", data<QueueData>(self)->name,
             (long long)g_requests, (long long)(g_bytesRead >> 20));
@@ -373,6 +421,8 @@ HRESULT WINAPI Factory_CreateQueue(void*, const QueueDesc* desc, const void*, vo
     if (!obj) return E_OUTOFMEMORY;
     QueueData* q = data<QueueData>(obj);
     InitializeSRWLock(&q->lock);
+    InitializeSRWLock(&q->running);
+    q->commands = new std::vector<Command>();
     q->pending = S_OK;
     q->errorEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     strncpy_s(q->name, desc && desc->name ? desc->name : "", _TRUNCATE);

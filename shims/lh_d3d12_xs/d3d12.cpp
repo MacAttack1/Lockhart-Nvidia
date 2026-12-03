@@ -2983,7 +2983,8 @@ const std::vector<uint8_t>* debug_pixel_stage(const std::vector<StreamSub>& subs
     static const bool on = [] {
         char v[8] = {};
         const bool o = GetEnvironmentVariableA("LH_DEBUG_PS", v, sizeof(v)) && v[0] == '1';
-        if (o) lh::log("LH_DEBUG_PS=1: every translated pixel stage writes magenta (diagnostic)");
+        lh::log(o ? "LH_DEBUG_PS=1: every translated pixel stage writes magenta (diagnostic)"
+                  : "LH_DEBUG_PS is off: pixel stages are the game's (lockhart run ... --magenta turns it on)");
         return o;
     }();
     if (!on) return nullptr;
