@@ -391,6 +391,7 @@ volatile LONG64 g_presents = 0;
 // CreatePlacedResourceX fallbacks (NOT SHARED): how many, and their GPU memory (made, not live).
 volatile LONG64 g_separateBytes = 0, g_separateCount = 0;
 extern volatile LONG64 g_texAtBytes;  // texture_upload.h
+void retire_tick(LONG64 frame);       // resource lifetimes (after the includes below)
 IDXGIAdapter1* adapter_for_luid(LUID luid);
 // Where the time goes (logged every 150 frames from Queue_PresentX): per submission, the constant
 // buffer copies, the texture checks and uploads, the GPU's run of the lists and Lockhart's wait
@@ -428,6 +429,7 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
     }
     if (frame) present_frame(data<QueueData>(self)->real, data<QueueData>(self)->desc, frame);
     view_probe_report();  // view_probe.h: once, after the probed lists ran
+    retire_tick(k);       // resources the game let go two frames ago
     if (k % 150 == 0) {
         // Frame time and Lockhart's share of it, since the last report (g_time).
         static LONG64 lastAt = 0;
@@ -1174,6 +1176,12 @@ struct ResourceData {
     uint64_t realOffset;   // buffers in place: where the game's buffer starts inside `real` (a window)
     bool segmented;        // a buffer over several runs of physical pages: one PC buffer per run, each in
                            // g_gpuRanges; `real` is the first (segment_at finds the others)
+    // Lifetime (Resource_AddRef / Resource_Release): references beyond the first; -1 once the
+    // game let go of it. The segments and their game addresses, to take them out of g_gpuRanges.
+    volatile LONG extraRefs;
+    ID3D12Resource** segs;
+    uint64_t* segAt;
+    UINT segCount;
 };
 void** g_resourceVt;
 SRWLOCK g_heapLock = SRWLOCK_INIT;
@@ -1614,6 +1622,12 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->desc = *desc;
     d->realOffset = realOffset;
     d->segmented = !segs.empty();
+    if (!segs.empty()) {
+        d->segCount = (UINT)segs.size();
+        d->segs = new ID3D12Resource*[segs.size()];
+        d->segAt = new uint64_t[segs.size()];
+        for (size_t i = 0; i < segs.size(); i++) d->segAt[i] = segs[i].first, d->segs[i] = segs[i].second;
+    }
     AcquireSRWLockExclusive(&g_gpuLock);
     if (!segs.empty()) {
         for (size_t i = 0; i < segs.size(); i++) {
@@ -3460,6 +3474,94 @@ void view_probe(ListState* s, ID3D12GraphicsCommandList* L, uint32_t first, cons
 #include "rect_gs_compile.h"
 #include "view_probe.h"
 
+// ---- resource lifetimes ----------------------------------------------------------------------
+// The game's resources were never freed: Release on any of Lockhart's objects did nothing, so
+// every texture and buffer the game streamed in and let go kept its GPU memory. Entering the
+// story that came to about 4.8 GB on a 6 GB card (2,800 separate copies of placed resources and
+// 9 texture pool heaps), the frame rate fell to 4 fps and the game's own thread gave up. Now the
+// game's last Release takes the resource out of every lookup at once (g_gpuRanges, texture
+// uploads) and releases the PC resource two frames later: every submission before it has
+// finished by then (Queue_ExecuteCommandLists waits for the GPU), and Lockhart's other records
+// of it (descriptor records, render target views, census) are cleared first.
+struct Retired {
+    std::vector<ID3D12Resource*> res;
+    void* cpu;
+    LONG64 frame;
+};
+SRWLOCK g_retireLock = SRWLOCK_INIT;
+std::vector<Retired>* g_retired;
+volatile LONG64 g_retiredCount = 0, g_retiredBytes = 0;
+ULONG WINAPI Resource_AddRef(void* self) { return (ULONG)InterlockedIncrement(&res_of(self)->extraRefs) + 1; }
+ULONG WINAPI Resource_Release(void* self) {
+    ResourceData* d = res_of(self);
+    const LONG left = InterlockedDecrement(&d->extraRefs);
+    if (left >= 0) return (ULONG)left + 1;
+    if (left < -1) return 0;  // released again after the last: ignore (the game's bug, not ours to crash on)
+    Retired r{};
+    r.cpu = d->cpu;
+    r.frame = g_presents;
+    AcquireSRWLockExclusive(&g_gpuLock);
+    auto drop = [](uint64_t at, ID3D12Resource* pc) {
+        auto it = g_gpuRanges.find(at);
+        if (it != g_gpuRanges.end() && it->second.res == pc) g_gpuRanges.erase(it);  // not a newer placement there
+    };
+    if (d->segs) {
+        for (UINT i = 0; i < d->segCount; i++) {
+            drop(d->segAt[i], d->segs[i]);
+            r.res.push_back(d->segs[i]);
+        }
+    } else if (d->real) {
+        if (d->xboxAddress) drop(d->xboxAddress, d->real);
+        r.res.push_back(d->real);
+    }
+    ReleaseSRWLockExclusive(&g_gpuLock);
+    for (ID3D12Resource* x : r.res) {
+        tex_retire(x);
+        const D3D12_RESOURCE_DESC xd = x->GetDesc();
+        if (xd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)  // buffers may be shared windows: only textures counted
+            InterlockedAdd64(&g_retiredBytes, (LONG64)g_pcDevice->GetResourceAllocationInfo(0, 1, &xd).SizeInBytes);
+    }
+    InterlockedIncrement64(&g_retiredCount);
+    d->real = nullptr;
+    d->cpu = nullptr;
+    AcquireSRWLockExclusive(&g_retireLock);
+    if (!g_retired) g_retired = new std::vector<Retired>;
+    g_retired->push_back(std::move(r));
+    ReleaseSRWLockExclusive(&g_retireLock);
+    return 0;
+}
+// Queue_PresentX: what was let go two frames ago and before goes now.
+void retire_tick(LONG64 frame) {
+    std::vector<Retired> due;
+    AcquireSRWLockExclusive(&g_retireLock);
+    if (g_retired)
+        for (size_t i = 0; i < g_retired->size();) {
+            if ((*g_retired)[i].frame + 2 <= frame) {
+                due.push_back(std::move((*g_retired)[i]));
+                (*g_retired)[i] = std::move(g_retired->back());
+                g_retired->pop_back();
+            } else {
+                i++;
+            }
+        }
+    ReleaseSRWLockExclusive(&g_retireLock);
+    if (due.empty()) return;
+    std::unordered_set<ID3D12Resource*> gone;
+    for (const Retired& r : due)
+        for (ID3D12Resource* x : r.res) gone.insert(x);
+    forget_resources(gone);  // record.h: descriptor records, render target views, census
+    for (Retired& r : due) {
+        for (ID3D12Resource* x : r.res) x->Release();
+        if (r.cpu) VirtualFree(r.cpu, 0, MEM_RELEASE);
+    }
+    static LONG64 lastLog = 0;
+    if (frame - lastLog >= 600) {
+        lastLog = frame;
+        lh::log("resources: %lld let go by the game so far (%lld MB of texture memory freed)", (long long)g_retiredCount,
+                (long long)(g_retiredBytes >> 20));
+    }
+}
+
 // The subobjects of a PC-layout pipeline stream: (type, payload offset). False if the layout
 // is not one the PC knows.
 struct StreamSub { uint32_t type; size_t payload; };
@@ -4355,6 +4457,8 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         g_resourceVt[9] = (void*)&Resource_Unmap;
         g_resourceVt[10] = (void*)&Resource_GetDesc;
         g_resourceVt[11] = (void*)&Resource_GetGPUVirtualAddress;
+        g_resourceVt[1] = (void*)&Resource_AddRef;
+        g_resourceVt[2] = (void*)&Resource_Release;
         vt[6] = (void*)&Object_SetName;
         vt[8] = (void*)&Device_CreateCommandQueue;
         vt[26] = (void*)&Device_GetCustomHeapProperties;

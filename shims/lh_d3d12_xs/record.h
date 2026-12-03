@@ -201,6 +201,21 @@ ID3D12Resource* view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h) {
     return r;
 }
 
+// Resources about to be released (retire_tick): no record, render target view or census sample
+// may name them afterwards.
+void forget_resources(const std::unordered_set<ID3D12Resource*>& gone) {
+    for (UINT i = 0; i < kRecords; i++)
+        if (g_recRes[i] && gone.count(g_recRes[i])) g_recRes[i] = nullptr;
+    for (int i = 0; i < 8; i++)
+        if (ID3D12Resource* c = g_censusRt[i]; c && gone.count(c)) g_censusRt[i] = nullptr;
+    AcquireSRWLockExclusive(&g_viewResLock);
+    if (g_viewRes)
+        for (auto it = g_viewRes->begin(); it != g_viewRes->end();) {
+            if (gone.count(it->second)) it = g_viewRes->erase(it);
+            else ++it;
+        }
+    ReleaseSRWLockExclusive(&g_viewResLock);
+}
 void copy_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE to, D3D12_CPU_DESCRIPTOR_HANDLE from) {
     note_view_resource(to, view_resource(from));
 }

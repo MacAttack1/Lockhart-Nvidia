@@ -32,6 +32,7 @@ struct TexUpload {
     volatile LONG calm;         // checks in a row that found nothing new: the wait doubles with each
     volatile LONG last;  // 0 never named, 1 GPU-written, 2 nothing readable, 3 all zero, 4 unchanged, 5 uploaded, 6 upload failed
     volatile LONG uploads;
+    volatile LONG dead;  // the game let go of the resource: never checked or uploaded again
 };
 const char* const kTexLast[] = {"never named at a submission", "GPU-written (left to the GPU)", "memory not readable",
                                 "memory all zero", "memory unchanged since its upload", "uploaded", "upload failed"};
@@ -86,6 +87,17 @@ TexUpload* tex_of(ID3D12Resource* r) {
     TexUpload* t = it == g_texByReal.end() ? nullptr : it->second;
     ReleaseSRWLockShared(&g_texLock);
     return t;
+}
+// The game released the resource of `r` (Resource_Release): no more uploads into it. The entry
+// stays (lists and descriptor records may still point at it), marked dead.
+void tex_retire(ID3D12Resource* r) {
+    AcquireSRWLockExclusive(&g_texLock);
+    auto it = g_texByReal.find(r);
+    if (it != g_texByReal.end()) {
+        InterlockedExchange(&it->second->dead, 1);
+        g_texByReal.erase(it);
+    }
+    ReleaseSRWLockExclusive(&g_texLock);
 }
 // record.h: a list copies into `r` on the GPU.
 void tex_gpu_written(ID3D12Resource* r) {
@@ -348,6 +360,7 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
     std::vector<std::pair<TexUpload*, uint64_t>> done;  // textures recorded, and the hash they get
     for (void* v : all) {
         TexUpload* t = (TexUpload*)v;
+        if (t->dead) continue;
         if (t->gpuWritten) {
             InterlockedIncrement64(&g_texSkippedGpu);
             t->last = 1;
