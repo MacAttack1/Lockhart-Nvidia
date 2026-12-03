@@ -7,19 +7,13 @@
 #include "xtexture.h"
 #include <windows.h>
 #include <d3d12.h>
+#include "console.h"
 #include <cstdlib>
 
 namespace lh {
 
-// The XOR swizzle modes depend on the GPU's pipes. Series X unless LH_CONSOLE=S.
-inline xtex::PipeConfig console_pipes() {
-    static const xtex::PipeConfig p = [] {
-        char v[8] = {};
-        const bool s = GetEnvironmentVariableA("LH_CONSOLE", v, sizeof(v)) && (v[0] == 'S' || v[0] == 's');
-        return s ? xtex::Pipes8Packers4 : xtex::Pipes32Packers8;
-    }();
-    return p;
-}
+// The XOR swizzle modes depend on the console GPU's pipes (console.h).
+inline xtex::PipeConfig console_pipes() { return console_is_series_s() ? xtex::Pipes8Packers4 : xtex::Pipes32Packers8; }
 
 inline bool console_dimension(UINT d, xtex::Dimension& out) {
     switch (d) {

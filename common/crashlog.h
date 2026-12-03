@@ -261,7 +261,15 @@ inline LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
     log("  stack:");
     log_stack(*ep->ContextRecord);
     // An int3 or access violation outside a debugger is almost always fatal for a game: dump once.
-    if (!is_cpp && InterlockedExchange(&dumped, 1) == 0) write_minidump(ep);
+    // Only for faults in the game's own code. The NVIDIA shader compiler (nvgpucomp64.dll) faults
+    // and recovers on its own while it builds some pipelines; a dump written from inside that
+    // (MiniDumpWriteDump in the faulting process, 100 threads suspended mid-compile) hung a run
+    // for 5 minutes on a black screen - its last line was this exception, then nothing.
+    const uint64_t game = (uint64_t)GetModuleHandleW(nullptr);
+    const auto* nt = (const IMAGE_NT_HEADERS64*)(game + ((const IMAGE_DOS_HEADER*)game)->e_lfanew);
+    const uint64_t at = (uint64_t)ep->ExceptionRecord->ExceptionAddress;
+    const bool inGame = at >= game && at < game + nt->OptionalHeader.SizeOfImage;
+    if (!is_cpp && inGame && InterlockedExchange(&dumped, 1) == 0) write_minidump(ep);
     inside = false;
     return EXCEPTION_CONTINUE_SEARCH;  // never change the game's own handling
 }

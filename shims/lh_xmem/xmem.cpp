@@ -29,6 +29,8 @@
 #include "../../common/cpucompat.h"
 #include "../../common/gameprobe.h"
 #include "../../common/xboxpaths.h"
+#include "../../common/console.h"
+#pragma comment(lib, "advapi32.lib")  // the ConsoleMode registry hooks pass other keys on
 #include <intrin.h>
 #include <tlhelp32.h>
 #include <cerrno>
@@ -1081,6 +1083,55 @@ static BOOL WINAPI hook_ShowWindow(HWND hwnd, int cmd) {
     return ShowWindow(hwnd, cmd);
 }
 
+// ---- the console model ----------------------------------------------------------------------
+// The device type is not a runtime call: code linked into the game reads ConsoleMode from
+// HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM (RegOpenKeyW / RegOpenKeyExW,
+// RegQueryValueExW) and takes a missing value for a PC; it then sizes its memory, resolution and
+// streaming by it. 0x60 is Series S, 0x64 Series X (VIctory xsystem.rs device_type, which runs
+// this game in Series S on 6-8 GB cards). Which one: lh::console_is_series_s (LH_CONSOLE).
+static uint8_t g_oemKey;  // stands for the key; never a real handle value
+static bool is_oem_path(const wchar_t* sub) {
+    return sub && _wcsicmp(sub, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM") == 0;
+}
+static LSTATUS WINAPI hook_RegOpenKeyW(HKEY root, LPCWSTR sub, PHKEY out) {
+    if (root == (HKEY)&g_oemKey) return ERROR_FILE_NOT_FOUND;
+    if (root == HKEY_LOCAL_MACHINE && is_oem_path(sub) && out) {
+        *out = (HKEY)&g_oemKey;
+        return ERROR_SUCCESS;
+    }
+    return RegOpenKeyW(root, sub, out);
+}
+static LSTATUS WINAPI hook_RegOpenKeyExW(HKEY root, LPCWSTR sub, DWORD options, REGSAM sam, PHKEY out) {
+    if (root == (HKEY)&g_oemKey) return ERROR_FILE_NOT_FOUND;
+    if (root == HKEY_LOCAL_MACHINE && is_oem_path(sub) && out) {
+        *out = (HKEY)&g_oemKey;
+        return ERROR_SUCCESS;
+    }
+    return RegOpenKeyExW(root, sub, options, sam, out);
+}
+static LSTATUS WINAPI hook_RegQueryValueExW(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE data, LPDWORD size) {
+    if (key != (HKEY)&g_oemKey) return RegQueryValueExW(key, name, reserved, type, data, size);
+    if (!name || _wcsicmp(name, L"ConsoleMode") != 0) return ERROR_FILE_NOT_FOUND;
+    if (data && !size) return ERROR_INVALID_PARAMETER;
+    const DWORD mode = lh::console_is_series_s() ? 0x60 : 0x64;
+    static volatile LONG told = 0;
+    if (InterlockedIncrement(&told) <= 4)
+        lh::log("console: the game asked which console it runs on -> %s (ConsoleMode 0x%lx; LH_CONSOLE=X for Series X)",
+                mode == 0x60 ? "Xbox Series S" : "Xbox Series X", mode);
+    if (type) *type = REG_DWORD;
+    if (!size) return ERROR_SUCCESS;
+    const DWORD room = *size;
+    *size = sizeof(DWORD);
+    if (!data) return ERROR_SUCCESS;
+    if (room < sizeof(DWORD)) return ERROR_MORE_DATA;
+    memcpy(data, &mode, sizeof(mode));
+    return ERROR_SUCCESS;
+}
+static LSTATUS WINAPI hook_RegCloseKey(HKEY key) {
+    if (key == (HKEY)&g_oemKey) return ERROR_SUCCESS;
+    return RegCloseKey(key);
+}
+
 // Point the game's imported memory, library-loading and file functions at our hooks.
 static void patch_game_imports() {
     struct Hook { const char* name; void* fn; };
@@ -1103,6 +1154,10 @@ static void patch_game_imports() {
         {"remove", (void*)hook_remove},
         {"CreateWindowExA", (void*)hook_CreateWindowExA},
         {"ShowWindow", (void*)hook_ShowWindow},
+        {"RegOpenKeyW", (void*)hook_RegOpenKeyW},
+        {"RegOpenKeyExW", (void*)hook_RegOpenKeyExW},
+        {"RegQueryValueExW", (void*)hook_RegQueryValueExW},
+        {"RegCloseKey", (void*)hook_RegCloseKey},
     };
     auto mod = (uint8_t*)GetModuleHandleW(nullptr);
     auto dos = (IMAGE_DOS_HEADER*)mod;
@@ -1114,7 +1169,8 @@ static void patch_game_imports() {
         const char* dll = (const char*)(mod + d->Name);
         if (_strnicmp(dll, "api-ms-win-core-", 16) != 0 && _stricmp(dll, "kernel32.dll") != 0 &&
             _stricmp(dll, "api-ms-win-crt-filesystem-l1-1-0.dll") != 0 &&
-            _strnicmp(dll, "ext-ms-win-rtcore-ntuser-window-", 32) != 0 && _stricmp(dll, "user32.dll") != 0)
+            _strnicmp(dll, "ext-ms-win-rtcore-ntuser-window-", 32) != 0 && _stricmp(dll, "user32.dll") != 0 &&
+            _stricmp(dll, "advapi32.dll") != 0)
             continue;
         auto names = (IMAGE_THUNK_DATA64*)(mod + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
         auto iat = (IMAGE_THUNK_DATA64*)(mod + d->FirstThunk);
