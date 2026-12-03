@@ -28,6 +28,8 @@ struct TexUpload {
     volatile LONG logged;
     // census: what the last submission that named it found, and how often it was uploaded.
     volatile LONG64 checkedAt;  // the frame (g_presents + 1) its memory was last checked in; 0 never
+    volatile LONG64 nextAt;     // the first frame (g_presents + 1) it is checked again
+    volatile LONG calm;         // checks in a row that found nothing new: the wait doubles with each
     volatile LONG last;  // 0 never named, 1 GPU-written, 2 nothing readable, 3 all zero, 4 unchanged, 5 uploaded, 6 upload failed
     volatile LONG uploads;
 };
@@ -47,7 +49,7 @@ SRWLOCK g_texLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12Resource*, TexUpload*> g_texByReal;
 volatile LONG g_texRegistered = 0, g_texRefused = 0;
 volatile LONG64 g_texUploads = 0, g_texUploadBytes = 0, g_texUnreadable = 0, g_texMismatch = 0, g_texSkippedGpu = 0, g_texNamed = 0,
-                g_texZero = 0;
+                g_texZero = 0, g_texResting = 0;
 
 // CreatePlacedResourceX: a texture in separate GPU memory, `game` the game's description.
 void tex_register(ID3D12Resource* r, uint64_t address, const D3D12_RESOURCE_DESC& game) {
@@ -318,7 +320,14 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
         // Once a frame: a texture named by many submissions of a frame (the menus name the same
         // few in dozens) was sampled each time - 64 VirtualQuery calls a texture, the thread
         // that submits spent its time there (both thread samples of a run at 1.2 fps).
+        // And less often while it does not change, as xcl-dev/xcl does for the memory it cannot
+        // write-watch (title_textures.rs, STREAM_RECHECK_MILESTONES): every frame after a change,
+        // then 2, 4 ... 64 frames apart (8 for memory still zero, which streaming fills later).
         const LONG64 frame = g_presents + 1;  // + 1: 0 is never checked
+        if (frame < t->nextAt) {
+            InterlockedIncrement64(&g_texResting);
+            continue;
+        }
         if (InterlockedExchange64(&t->checkedAt, frame) == frame) continue;
         uint64_t h = 0;
         bool zero = false;
@@ -329,6 +338,12 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
         }
         if (zero) InterlockedIncrement64(&g_texZero);
         t->last = zero ? 3 : h == t->hash ? 4 : t->last;
+        {
+            const bool same = zero || h == t->hash;
+            const LONG c = same ? (t->calm < (zero ? 3 : 6) ? t->calm + 1 : (zero ? 3 : 6)) : 0;
+            t->calm = c;
+            t->nextAt = frame + (1ll << c);
+        }
         if (zero || h == t->hash) continue;  // nothing written yet / nothing new
         if (!L) {
             const D3D12_COMMAND_LIST_TYPE type = q->desc.Type;

@@ -72,10 +72,11 @@ void record_report(LONG64 presents) {
     }
     lh::log("%s", line);
     lh::log("record: game textures - %ld registered for upload, %ld without a console layout; named by lists at submission %lld; "
-            "uploaded %lld (%lld MB); unreadable %lld; disagreeing %lld; skipped as GPU-written %lld; still all zero %lld",
+            "uploaded %lld (%lld MB); unreadable %lld; disagreeing %lld; skipped as GPU-written %lld; still all zero %lld; "
+            "not checked (unchanged lately) %lld",
             (long)g_texRegistered, (long)g_texRefused, (long long)g_texNamed, (long long)g_texUploads,
             (long long)(g_texUploadBytes >> 20), (long long)g_texUnreadable, (long long)g_texMismatch, (long long)g_texSkippedGpu,
-            (long long)g_texZero);
+            (long long)g_texZero, (long long)g_texResting);
     lh::log("record: descriptor tags read - found %lld, empty (zero) %lld, other bytes %lld, stale %lld, unreadable %lld; records %ld",
             (long long)g_tagStats[0], (long long)g_tagStats[1], (long long)g_tagStats[4], (long long)g_tagStats[2],
             (long long)g_tagStats[3], (long)g_recCount);
