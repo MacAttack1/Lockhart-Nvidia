@@ -94,6 +94,20 @@ const char* res_text(ID3D12Resource* r, char* buf, size_t n) {
 // Queue_PresentX), so the log tells which of them got anything drawn.
 ID3D12Resource* volatile g_censusRt[8];
 ID3D12Resource* census_rt(int i) { return i >= 0 && i < 8 ? g_censusRt[i] : nullptr; }
+// present.h: the shown picture changed (another screen) - describe the next 40 draws, sample
+// their render targets two frames on, and probe their tables again. At most 6 times a run.
+volatile LONG64 g_censusSampleAt = -1;
+void view_probe_rearm();  // view_probe.h
+void census_on_change(LONG64 k) {
+    static volatile LONG windows = 0;
+    if (!recording_on() || InterlockedIncrement(&windows) > 6) return;
+    lh::log("census: the picture changed at frame %lld - the next 40 commands in detail", (long long)k);
+    for (int i = 0; i < 8; i++) g_censusRt[i] = nullptr;
+    view_probe_rearm();
+    InterlockedExchange64(&g_censusSampleAt, k + 2);
+    InterlockedExchange(&g_census, 40);
+}
+LONG64 census_sample_at() { return g_censusSampleAt; }
 bool census(ListState* s, const char* what, const char* extra) {
     if (g_census <= 0 || InterlockedDecrement(&g_census) < 0) return false;
     for (int i = 0; i < 8 && s->rt0; i++) {

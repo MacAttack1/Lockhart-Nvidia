@@ -239,6 +239,16 @@ void present_summary(Presenter& p, const D3D12_RESOURCE_DESC& d, const D3D12_PLA
     }
     D3D12_RANGE none{0, 0};
     p.readback->Unmap(0, &none);
+    // Sampled every 150 frames; logged at 60, 600, every 3600 - and whenever the picture changed
+    // (another screen: a census of the next draws follows, census_on_change).
+    static uint64_t last[4] = {~0ull, 0, 0, 0};
+    const uint64_t now[4] = {n ? lit * 100 / n : 0, n ? sum[0] / n : 0, n ? sum[1] / n : 0, n ? sum[2] / n : 0};
+    bool changed = false;
+    for (int c = 0; c < 4; c++) changed |= (now[c] > last[c] ? now[c] - last[c] : last[c] - now[c]) > (c ? 16u : 10u);
+    if (last[0] == ~0ull) changed = false;
+    memcpy(last, now, sizeof(last));
+    if (changed) census_on_change(k);
+    if (!changed && k != 60 && k != 600 && k % 3600 != 0) return;
     if (rgba8)
         lh::log("present: frame %lld (%llux%u fmt %u): %.1f%% of sampled pixels not black, average (%llu %llu %llu), brightest "
                 "channels (%llu %llu %llu)", (long long)k, (unsigned long long)d.Width, d.Height, f, n ? 100.0 * lit / n : 0.0,
@@ -388,7 +398,7 @@ void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd
             from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             p.list->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
             const LONG64 k = ++p.frames;
-            const bool sample = k == 60 || k == 600 || k % 3600 == 0;
+            const bool sample = k == 60 || k % 150 == 0;
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
             if (sample) {
                 UINT64 bytes = 0;

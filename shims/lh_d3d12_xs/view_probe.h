@@ -151,10 +151,16 @@ void view_probe(ListState* s, ID3D12GraphicsCommandList* L, uint32_t first, cons
 
 // Queue_PresentX: the probes recorded so far, once their lists have run (every submission is
 // waited for, so by the next frame they have).
+volatile LONG g_probeReported = 0;
+// census_on_change: probe the next census draws too (reported again after them).
+void view_probe_rearm() {
+    if (g_probeCpu) memset(g_probeCpu, 0, kProbes * 256);
+    InterlockedExchange(&g_probeCount, 0);
+    InterlockedExchange(&g_probeReported, 0);
+}
 void view_probe_report() {
-    static bool done = false;
-    if (done || !g_probeCpu || g_probeCount <= 0) return;
-    done = true;
+    if (g_probeReported || !g_probeCpu || g_probeCount <= 0) return;
+    InterlockedExchange(&g_probeReported, 1);
     const int n = g_probeCount < kProbes ? (int)g_probeCount : kProbes;
     for (int i = 0; i < n; i++) {
         const uint32_t* o = g_probeCpu + i * kProbeDwords;

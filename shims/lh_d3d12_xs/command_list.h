@@ -217,6 +217,7 @@ void* WINAPI List_Allocate(void* self, uint64_t size, uint64_t alignment) {
 
 bool safe_write(uint64_t dst, const void* src, size_t n);
 bool safe_copy(uint64_t dst, uint64_t src, size_t n);
+bool mem_readable(uint64_t at, size_t n);  // texture_upload.h
 
 void run_deferred(void* list) {
     ListState* s = data<ListData>(list)->state;
@@ -224,7 +225,11 @@ void run_deferred(void* list) {
     for (const DeferredOp& op : s->ops) {
         bool ok = true;
         if (op.kind == 1) {
-            ok = safe_copy(op.dst, op.src_or_value, (size_t)op.len);
+            // Asked first, not faulted on: a fault goes through the crash logger (a minidump each).
+            // A source with no memory behind it is a PC-only resource (a texture the GPU wrote):
+            // its bytes are not in the game's memory, so there is nothing to copy here.
+            ok = mem_readable(op.src_or_value, (size_t)op.len) && mem_readable(op.dst, (size_t)op.len) &&
+                 safe_copy(op.dst, op.src_or_value, (size_t)op.len);
         } else {
             uint64_t v = op.src_or_value;
             if (op.kind >= 2) {
@@ -240,7 +245,7 @@ void run_deferred(void* list) {
         if (!ok) {
             static volatile LONG n = 0;
             if (InterlockedIncrement(&n) <= 8)
-                lh::log("command list: deferred %s at 0x%llx failed (unwritable)", op.kind == 1 ? "copy" : "write",
+                lh::log("command list: deferred %s at 0x%llx failed (no memory there)", op.kind == 1 ? "copy" : "write",
                         (unsigned long long)op.dst);
         }
     }

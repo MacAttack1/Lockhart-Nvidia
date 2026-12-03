@@ -343,6 +343,8 @@ void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd
 void sample_texture(ID3D12CommandQueue* queue, ID3D12Resource* r, const char* label);  // present.h
 ID3D12Resource* census_rt(int i);                                                      // record.h
 void view_probe_report();                                                              // view_probe.h
+void census_on_change(LONG64 k);                                                       // record.h
+LONG64 census_sample_at();                                                             // record.h
 ID3D12Resource* res_real(void* xboxResource);
 HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const void*) {
     LONG64 k = InterlockedIncrement64(&g_presents);
@@ -364,7 +366,7 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
     view_probe_report();  // view_probe.h: once, after the probed lists ran
     // Diagnostic: after frame 3000's census, what its render targets hold (record.h g_censusRt) and
     // the frame itself.
-    if (k == 3001 && recording_on() && data<QueueData>(self)->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    if ((k == 3001 || k == census_sample_at()) && recording_on() && data<QueueData>(self)->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         for (int i = 0; i < 8; i++)
             if (ID3D12Resource* r = census_rt(i)) sample_texture(data<QueueData>(self)->real, r, "census render target");
         if (frame) sample_texture(data<QueueData>(self)->real, res_real(frame), "presented frame");
