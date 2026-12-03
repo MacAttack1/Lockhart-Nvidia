@@ -114,24 +114,36 @@ bool mem_readable(uint64_t at, size_t n) {
     }
     return true;
 }
+// [src, src+n) copied to dst through ReadProcessMemory on this process: true only if all of it
+// was readable. Neither faults (no crash logger) nor asks VirtualQuery, which walks the whole
+// region around the address to size it - in the game's 24 GB reservations that cost the texture
+// checks about 3 ms a call (25 ms a frame for 8 calls on a loading screen, 1.2 fps when every
+// submission checked). On failure dst holds an unspecified part of the bytes.
+bool read_quiet(void* dst, uint64_t src, size_t n) {
+    SIZE_T got = 0;
+    return src && ReadProcessMemory(GetCurrentProcess(), (const void*)src, dst, n, &got) && got == n;
+}
 // The game's memory at `src`: readable regions copied, the rest (a streamed texture holds memory
 // for its smaller mips only, or its pages come later) zeros. False if nothing was readable.
 bool read_pages(uint8_t* dst, uint64_t src, size_t n) {
+    if (read_quiet(dst, src, n)) return true;  // all of it (the usual case)
+    // Part of it: 64 KB runs (the console's page), a run that fails page by page (4 KB).
     bool any = false;
     const uint64_t end = src + n;
     for (uint64_t at = src; at < end;) {
-        MEMORY_BASIC_INFORMATION mi{};
-        uint64_t next = (at + 4096) & ~4095ull;
-        bool ok = false;
-        if (VirtualQuery((const void*)at, &mi, sizeof(mi))) {
-            const uint64_t regionEnd = (uint64_t)mi.BaseAddress + mi.RegionSize;
-            if (regionEnd > at) next = regionEnd;
-            const DWORD p = mi.Protect & 0xFF;
-            ok = mi.State == MEM_COMMIT && !(mi.Protect & PAGE_GUARD) && p != PAGE_NOACCESS && p != PAGE_EXECUTE;
-        }
+        const uint64_t next = (at + 0x10000) & ~0xFFFFull;
         const size_t take = (size_t)((next < end ? next : end) - at);
-        if (ok && safe_read_bytes(dst + (at - src), (const void*)at, take)) any = true;
-        else memset(dst + (at - src), 0, take);
+        if (read_quiet(dst + (at - src), at, take)) {
+            any = true;
+        } else {
+            for (uint64_t p = at; p < at + take;) {
+                const uint64_t pn = (p + 4096) & ~4095ull;
+                const size_t k = (size_t)((pn < at + take ? pn : at + take) - p);
+                if (read_quiet(dst + (p - src), p, k)) any = true;
+                else memset(dst + (p - src), 0, k);
+                p += k;
+            }
+        }
         at += take;
     }
     return any;
@@ -179,7 +191,7 @@ bool tex_sample(const TexUpload* t, uint64_t* hash, bool* zero) {
     for (int i = 0; i < 64; i++) {
         const uint64_t n = size < 64 ? size : 64;
         const uint64_t off = size > 64 ? (size - 64) * (uint64_t)i / 63 : 0;
-        if (!mem_readable(t->address + off, (size_t)n) || !safe_read_bytes(buf, (const void*)(t->address + off), (size_t)n)) {
+        if (!read_quiet(buf, t->address + off, (size_t)n)) {
             h = (h ^ 0xA5u) * 1099511628211ull;  // not mapped (yet)
             continue;
         }

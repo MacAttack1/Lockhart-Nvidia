@@ -564,7 +564,7 @@ void run_cbv_copies(void* list) {
                         "more than %llu MB of constants", (unsigned long long)c.src, c.size, (unsigned long long)(kCbvRing >> 20));
             continue;
         }
-        if (!c.src || !mem_readable(c.src, c.size) || !safe_read_bytes(dst, (const void*)c.src, c.size)) {
+        if (!read_quiet(dst, c.src, c.size)) {  // texture_upload.h
             memset(dst, 0, c.size);
             rec(kCbvUnreadable);
         }

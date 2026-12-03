@@ -1138,13 +1138,14 @@ static void patch_game_imports() {
 
 // ---- where the game's threads are (diagnostic) -----------------------------------------------
 // The game can sit on one screen for minutes with the same three draws a frame. To see what it
-// waits for, every thread's stack is sampled twice (90 s and 150 s in; LH_THREAD_SAMPLES=0 turns
-// it off): the instruction pointers are captured while the thread is suspended (no logging, no
+// waits for, every thread's stack is sampled at 90 s and 150 s in, then every 5 minutes up to 8
+// samples in all - a run stuck on a loading screen 20 minutes in was sampled only early
+// (LH_THREAD_SAMPLES=0 turns it off): the instruction pointers are captured while the thread is suspended (no logging, no
 // allocation then, so a suspended lock holder cannot block us), and written out afterwards.
 DWORD WINAPI thread_sampler(LPVOID) {
-    const DWORD at[] = {90000, 60000};
-    for (int round = 0; round < 2; round++) {
-        Sleep(at[round]);
+    constexpr int kRounds = 8;
+    for (int round = 0; round < kRounds; round++) {
+        Sleep(round == 0 ? 90000 : round == 1 ? 60000 : 300000);
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap == INVALID_HANDLE_VALUE) return 0;
         struct Sample {
@@ -1188,7 +1189,7 @@ DWORD WINAPI thread_sampler(LPVOID) {
             CloseHandle(t);
         }
         CloseHandle(snap);
-        lh::log("threads: sample %d of 2 - %d threads", round + 1, count);
+        lh::log("threads: sample %d of %d - %d threads", round + 1, kRounds, count);
         for (int i = 0; i < count; i++) {
             lh::log("  thread %lu:", samples[i].tid);
             for (int k = 0; k < samples[i].n; k++) {
