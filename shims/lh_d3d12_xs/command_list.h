@@ -30,6 +30,8 @@ struct RootArgs {
 };
 
 struct ListState {
+    D3D12_VIEWPORT vp0{};   // first viewport and scissor (census)
+    D3D12_RECT sc0{};
     void* pipeline = nullptr;
     void* graphicsRoot = nullptr;
     void* computeRoot = nullptr;

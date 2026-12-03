@@ -84,9 +84,12 @@ void census(ListState* s, const char* what, const char* extra) {
     if (g_census <= 0 || InterlockedDecrement(&g_census) < 0) return;
     const TranslatedPipeline* tp = s->pipeline ? translated_pipeline(s->pipeline) : nullptr;
     char a[64], b[64];
-    lh::log("census: %s pso %p (%s%s) topo %u | %u RTs, rt0 %s, depth %s, viewport %.0fx%.0f | %s", what, s->pipeline,
+    lh::log("census: %s pso %p (%s%s) topo %u | %u RTs, rt0 %s %p%s, depth %s, viewport %.0f,%.0f %.0fx%.0f depth %.2f-%.2f, "
+            "scissor %ld,%ld-%ld,%ld | %s", what, s->pipeline,
             tp ? "translated" : "not translated", tp && tp->rects ? ", rectangles" : "", s->topology, s->rtCount,
-            res_text(s->rt0, a, sizeof(a)), res_text(s->ds, b, sizeof(b)), s->vpW, s->vpH, extra);
+            res_text(s->rt0, a, sizeof(a)), (void*)s->rt0, s->rt0 && s->rt0 == g_presented ? " (the presented one)" : "",
+            res_text(s->ds, b, sizeof(b)), s->vp0.TopLeftX, s->vp0.TopLeftY, s->vp0.Width, s->vp0.Height, s->vp0.MinDepth,
+            s->vp0.MaxDepth, s->sc0.left, s->sc0.top, s->sc0.right, s->sc0.bottom, extra);
 }
 
 // ---- shared helpers ------------------------------------------------------------------------
@@ -260,10 +263,12 @@ void WINAPI Rec_RSSetViewports(void* self, UINT n, const D3D12_VIEWPORT* v) {
     if (n && v) {
         list_state(self)->vpW = v[0].Width;
         list_state(self)->vpH = v[0].Height;
+        list_state(self)->vp0 = v[0];
     }
     if (n && v) rl(self)->RSSetViewports(n > 16 ? 16 : n, v);
 }
 void WINAPI Rec_RSSetScissorRects(void* self, UINT n, const D3D12_RECT* r) {
+    if (n && r) list_state(self)->sc0 = r[0];
     if (n && r) rl(self)->RSSetScissorRects(n > 16 ? 16 : n, r);
 }
 void WINAPI Rec_OMSetBlendFactor(void* self, const FLOAT* f) { rl(self)->OMSetBlendFactor(f); }
@@ -587,9 +592,16 @@ void WINAPI Rec_ClearRenderTargetView(void* self, D3D12_CPU_DESCRIPTOR_HANDLE rt
         census(s, "clear", e);
     }
     if (!res || !color) return;  // not a view Lockhart made: nothing known to clear
+    // LH_DEBUG_PS=1: clears paint green, so a target that reaches the screen shows even when no
+    // draw lands on it.
+    static const bool green = [] {
+        char v[8] = {};
+        return GetEnvironmentVariableA("LH_DEBUG_PS", v, sizeof(v)) && v[0] == '1';
+    }();
+    static const FLOAT kGreen[4] = {0.0f, 1.0f, 0.0f, 1.0f};
     const UINT before = tracked_state(s, res);
     move_to(s, L, res, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    L->ClearRenderTargetView(h, color, n, n ? r : nullptr);
+    L->ClearRenderTargetView(h, green ? kGreen : color, n, n ? r : nullptr);
     move_to(s, L, res, before);
     rec(kClears);
 }

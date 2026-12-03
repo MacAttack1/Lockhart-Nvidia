@@ -248,6 +248,8 @@ void present_summary(Presenter& p, const D3D12_RESOURCE_DESC& d, const D3D12_PLA
                 (unsigned long long)d.Width, d.Height, f, n ? 100.0 * lit / n : 0.0);
 }
 
+ID3D12Resource* volatile g_presented = nullptr;  // the PC resource last shown (census compares targets with it)
+
 void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource) {
     static const bool off = [] {
         char v[8] = {};
@@ -264,6 +266,7 @@ void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd
         if (InterlockedIncrement(&why) <= 3) lh::log("present: PresentX on a queue of type %d - not shown", (int)qd.Type);
         return;
     }
+    g_presented = src;
     D3D12_RESOURCE_DESC d = src->GetDesc();
     DXGI_FORMAT f = present_format(d.Format);
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1 || f == DXGI_FORMAT_UNKNOWN) {
