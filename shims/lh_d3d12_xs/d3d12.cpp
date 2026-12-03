@@ -388,6 +388,10 @@ HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void* batchesIn, 
 // resource is copied to the game's window (present.h). Only what the PC GPU has drawn into it
 // shows: the game's draws are not executed yet, so for now that is an empty frame.
 volatile LONG64 g_presents = 0;
+// CreatePlacedResourceX fallbacks (NOT SHARED): how many, and their GPU memory (made, not live).
+volatile LONG64 g_separateBytes = 0, g_separateCount = 0;
+extern volatile LONG64 g_texAtBytes;  // texture_upload.h
+IDXGIAdapter1* adapter_for_luid(LUID luid);
 // Where the time goes (logged every 150 frames from Queue_PresentX): per submission, the constant
 // buffer copies, the texture checks and uploads, the GPU's run of the lists and Lockhart's wait
 // for it, and the lists' deferred writes. Microseconds, summed since the last report.
@@ -439,6 +443,31 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
                     v[kTimeGpu] / 1000.0 / frames, v[kTimeDeferred] / 1000.0 / frames);
         }
         lastAt = t;
+        // Video memory: what this process uses of the budget Windows gives it. Over budget,
+        // Windows moves memory out of the GPU and the GPU's work crawls.
+        static IDXGIAdapter3* a3 = [] {
+            IDXGIAdapter3* out = nullptr;
+            if (g_pcDevice)
+                if (IDXGIAdapter1* a = adapter_for_luid(g_pcDevice->GetAdapterLuid())) {
+                    a->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&out);
+                    a->Release();
+                }
+            return out;
+        }();
+        if (a3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+            a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+            a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+            static LONG64 lastSep = -1;
+            if (k % 600 == 0 || local.CurrentUsage > local.Budget || (LONG64)g_separateCount != lastSep) {
+                lastSep = (LONG64)g_separateCount;
+                lh::log("video memory: %llu of %llu MB budget on the GPU%s, %llu MB in system memory; textures for views at an "
+                        "address %lld MB, separate copies of placed resources %lld (%lld MB)",
+                        (unsigned long long)(local.CurrentUsage >> 20), (unsigned long long)(local.Budget >> 20),
+                        local.CurrentUsage > local.Budget ? " (OVER BUDGET)" : "", (unsigned long long)(shared.CurrentUsage >> 20),
+                        (long long)(g_texAtBytes >> 20), (long long)g_separateCount, (long long)(g_separateBytes >> 20));
+            }
+        }
     }
     // Diagnostic: after frame 3000's census, what its render targets hold (record.h g_censusRt) and
     // the frame itself.
@@ -1571,6 +1600,8 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
         }
         // A texture: its contents come from the game's memory when lists sample it (texture_upload.h).
         tex_register(r, address, *desc);
+        InterlockedAdd64(&g_separateBytes, (LONG64)info.SizeInBytes);
+        InterlockedIncrement64(&g_separateCount);
     }
     void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
     if (!obj) {
