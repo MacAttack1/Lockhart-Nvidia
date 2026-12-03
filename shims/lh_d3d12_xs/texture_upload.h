@@ -78,17 +78,42 @@ void note_texture(ListState* s, void* t) {
     if (t) s->textures.insert(t);
 }
 
-// The game's memory at `src`, page by page where the whole cannot be read at once: pages that
-// are not mapped (a streamed texture holds memory for its smaller mips only, or its pages come
-// later) read as zeros. False if no page could be read.
+// Whether [at, at+n) is committed, readable memory - asked of Windows (VirtualQuery), not found
+// out by touching it: a fault, even one safe_read_bytes catches, goes through Lockhart's crash
+// logger first (log lines and a minidump each, about a second), and textures whose pages are not
+// mapped yet were checked 64 times a submission - the game stalled on it and died (a Bink movie
+// was starting, its frames in such textures).
+bool mem_readable(uint64_t at, size_t n) {
+    const uint64_t end = at + n;
+    while (at < end) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery((const void*)at, &mi, sizeof(mi))) return false;
+        const DWORD p = mi.Protect & 0xFF;
+        if (mi.State != MEM_COMMIT || (mi.Protect & PAGE_GUARD) || p == PAGE_NOACCESS || p == PAGE_EXECUTE) return false;
+        const uint64_t next = (uint64_t)mi.BaseAddress + mi.RegionSize;
+        if (next <= at) return false;
+        at = next;
+    }
+    return true;
+}
+// The game's memory at `src`: readable regions copied, the rest (a streamed texture holds memory
+// for its smaller mips only, or its pages come later) zeros. False if nothing was readable.
 bool read_pages(uint8_t* dst, uint64_t src, size_t n) {
-    if (safe_read_bytes(dst, (const void*)src, n)) return true;
     bool any = false;
-    for (size_t at = 0; at < n;) {
-        const size_t len = (size_t)((src + at + 4096) & ~4095ull) - (size_t)(src + at);
-        const size_t take = len < n - at ? len : n - at;
-        if (safe_read_bytes(dst + at, (const void*)(src + at), take)) any = true;
-        else memset(dst + at, 0, take);
+    const uint64_t end = src + n;
+    for (uint64_t at = src; at < end;) {
+        MEMORY_BASIC_INFORMATION mi{};
+        uint64_t next = (at + 4096) & ~4095ull;
+        bool ok = false;
+        if (VirtualQuery((const void*)at, &mi, sizeof(mi))) {
+            const uint64_t regionEnd = (uint64_t)mi.BaseAddress + mi.RegionSize;
+            if (regionEnd > at) next = regionEnd;
+            const DWORD p = mi.Protect & 0xFF;
+            ok = mi.State == MEM_COMMIT && !(mi.Protect & PAGE_GUARD) && p != PAGE_NOACCESS && p != PAGE_EXECUTE;
+        }
+        const size_t take = (size_t)((next < end ? next : end) - at);
+        if (ok && safe_read_bytes(dst + (at - src), (const void*)at, take)) any = true;
+        else memset(dst + (at - src), 0, take);
         at += take;
     }
     return any;
@@ -104,7 +129,7 @@ bool tex_sample(const TexUpload* t, uint64_t* hash, bool* zero) {
     for (int i = 0; i < 64; i++) {
         const uint64_t n = size < 64 ? size : 64;
         const uint64_t off = size > 64 ? (size - 64) * (uint64_t)i / 63 : 0;
-        if (!safe_read_bytes(buf, (const void*)(t->address + off), (size_t)n)) {
+        if (!mem_readable(t->address + off, (size_t)n) || !safe_read_bytes(buf, (const void*)(t->address + off), (size_t)n)) {
             h = (h ^ 0xA5u) * 1099511628211ull;  // not mapped (yet)
             continue;
         }

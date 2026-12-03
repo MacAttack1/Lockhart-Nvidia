@@ -2155,6 +2155,27 @@ const char* srv_problem(const D3D12_RESOURCE_DESC& rd, const D3D12_SHADER_RESOUR
         default: return nullptr;
     }
 }
+// A view's mip count past the resource's: the console clamps it to the mips there are, PC
+// removes the device ("MostDetailedMip ... MipLevels" - a 15-mip view of a 1-mip 32x16 texture
+// as a movie started). Cut to the mips the resource has from MostDetailedMip (-1, all of them,
+// is left alone).
+void clamp_srv_mips(const D3D12_RESOURCE_DESC& rd, D3D12_SHADER_RESOURCE_VIEW_DESC& v) {
+    const UINT mips = mip_count(rd);
+    auto cut = [mips](UINT most, UINT& levels) {
+        if (levels == (UINT)-1 || most >= mips) return;
+        if (levels == 0 || most + levels > mips) levels = mips - most;
+    };
+    switch (v.ViewDimension) {
+        case D3D12_SRV_DIMENSION_TEXTURE1D: cut(v.Texture1D.MostDetailedMip, v.Texture1D.MipLevels); break;
+        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: cut(v.Texture1DArray.MostDetailedMip, v.Texture1DArray.MipLevels); break;
+        case D3D12_SRV_DIMENSION_TEXTURE2D: cut(v.Texture2D.MostDetailedMip, v.Texture2D.MipLevels); break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: cut(v.Texture2DArray.MostDetailedMip, v.Texture2DArray.MipLevels); break;
+        case D3D12_SRV_DIMENSION_TEXTURE3D: cut(v.Texture3D.MostDetailedMip, v.Texture3D.MipLevels); break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE: cut(v.TextureCube.MostDetailedMip, v.TextureCube.MipLevels); break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: cut(v.TextureCubeArray.MostDetailedMip, v.TextureCubeArray.MipLevels); break;
+        default: break;
+    }
+}
 const char* uav_problem(const D3D12_RESOURCE_DESC& rd, const D3D12_UNORDERED_ACCESS_VIEW_DESC& v) {
     if (!(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return "resource lacks ALLOW_UNORDERED_ACCESS";
     const UINT mips = mip_count(rd), slices = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : rd.DepthOrArraySize;
@@ -2308,6 +2329,11 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
             null_srv(data<DeviceData>(self)->real, *use, h);
             return;
         }
+        if (use != &pc) {
+            pc = *use;
+            use = &pc;
+        }
+        clamp_srv_mips(rd, pc);
         if (const char* why = srv_problem(rd, *use)) {
             note_view_problem("#18 SRV", why, rd);
             null_srv(data<DeviceData>(self)->real, *use, h);
@@ -2525,7 +2551,7 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
     }
     // A texture view of memory with no PC texture behind it (none at all, or a buffer around
     // it): a PC texture of its own, filled from that memory (texture_upload.h).
-    if (x->view.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && rd &&
+    if (x->view.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && rd && x->address &&
         (!r || r->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
         if (ID3D12Resource* own = tex_at_address(x->address, *rd)) {
             r = own;
@@ -2592,6 +2618,7 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
             null_srv(data<DeviceData>(self)->real, x->view, h);
             return;
         }
+        clamp_srv_mips(have, v);
         if (const char* why = srv_problem(have, v)) {
             note_view_problem("#70 SRV", why, have);
             null_srv(data<DeviceData>(self)->real, x->view, h);
