@@ -3495,11 +3495,28 @@ SRWLOCK g_retireLock = SRWLOCK_INIT;
 std::vector<Retired>* g_retired;
 volatile LONG64 g_retiredCount = 0, g_retiredBytes = 0;
 ULONG WINAPI Resource_AddRef(void* self) { return (ULONG)InterlockedIncrement(&res_of(self)->extraRefs) + 1; }
+// LH_FREE=0: the game's Release frees nothing (as before 55e9805) - to tell whether freeing is
+// behind a problem.
+bool freeing_on() {
+    static const bool on = [] {
+        char v[8] = {};
+        const bool off = GetEnvironmentVariableA("LH_FREE", v, sizeof(v)) && v[0] == '0';
+        lh::log("resources: the game's Release %s (LH_FREE=0 turns it off)", off ? "frees NOTHING" : "frees the PC resource");
+        return !off;
+    }();
+    return on;
+}
 ULONG WINAPI Resource_Release(void* self) {
     ResourceData* d = res_of(self);
     const LONG left = InterlockedDecrement(&d->extraRefs);
     if (left >= 0) return (ULONG)left + 1;
     if (left < -1) return 0;  // released again after the last: ignore (the game's bug, not ours to crash on)
+    static volatile LONG shown = 0;
+    if (InterlockedIncrement(&shown) <= 40)
+        lh::log("resources: the game let go of %p (game address 0x%llx, dim %d, %llux%u, format %d, flags 0x%x%s) at frame %lld", self,
+                (unsigned long long)d->xboxAddress, (int)d->desc.Dimension, (unsigned long long)d->desc.Width, d->desc.Height,
+                (int)d->desc.Format, (unsigned)d->desc.Flags, d->committed ? ", committed" : "", (long long)g_presents);
+    if (!freeing_on()) return 0;
     Retired r{};
     r.cpu = d->cpu;
     r.frame = g_presents;
@@ -3557,6 +3574,7 @@ void retire_tick(LONG64 frame) {
         for (ID3D12Resource* x : r.res) x->Release();
         if (r.cpu) VirtualFree(r.cpu, 0, MEM_RELEASE);
     }
+    report_removed("after releasing resources the game let go of");
     static LONG64 lastLog = 0;
     if (frame - lastLog >= 600) {
         lastLog = frame;
