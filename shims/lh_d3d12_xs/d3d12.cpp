@@ -340,6 +340,9 @@ HRESULT WINAPI Queue_CopyPageMappings(void*, UINT count, const void*, uint64_t, 
 // shows: the game's draws are not executed yet, so for now that is an empty frame.
 volatile LONG64 g_presents = 0;
 void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource);
+void sample_texture(ID3D12CommandQueue* queue, ID3D12Resource* r, const char* label);  // present.h
+ID3D12Resource* census_rt(int i);                                                      // record.h
+ID3D12Resource* res_real(void* xboxResource);
 HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const void*) {
     LONG64 k = InterlockedIncrement64(&g_presents);
     report_removed("PresentX");  // cheap when the device is fine
@@ -357,6 +360,13 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
         frame = nullptr;
     }
     if (frame) present_frame(data<QueueData>(self)->real, data<QueueData>(self)->desc, frame);
+    // Diagnostic: after frame 3000's census, what its render targets hold (record.h g_censusRt) and
+    // the frame itself.
+    if (k == 3001 && recording_on() && data<QueueData>(self)->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        for (int i = 0; i < 8; i++)
+            if (ID3D12Resource* r = census_rt(i)) sample_texture(data<QueueData>(self)->real, r, "census render target");
+        if (frame) sample_texture(data<QueueData>(self)->real, res_real(frame), "presented frame");
+    }
     return S_OK;
 }
 // #34 Signal2X(fence, value, bottom-of-pipe sync, top-of-pipe sync)
@@ -1698,12 +1708,14 @@ struct PendingRecord {
     uint64_t address;  // the game address the view starts at
     uint32_t cbv;      // a constant buffer view: its size in bytes (pending_cbv); 0 otherwise
     void* tex;         // a view of a game texture: its TexUpload (pending_tex)
+    ID3D12Resource* res;  // the PC resource a texture view shows (pending_tex; census)
 };
 thread_local PendingRecord t_pending;
 uint32_t g_recStride[kRecords];
 uint64_t g_recAddr[kRecords];
 uint32_t g_recCbv[kRecords];  // constant buffer views: bytes from g_recAddr (record.h makes them per table)
 void* g_recTex[kRecords];     // views of game textures: their TexUpload (texture_upload.h)
+ID3D12Resource* g_recRes[kRecords];  // views of textures: the PC resource (census)
 
 // ---- the translated shaders' host tables (VIctory victory-shader emit/shader.rs) -----------
 // The console's buffer descriptor holds the element stride and the buffer's address; the
@@ -1782,7 +1794,9 @@ void pending_cbv(uint32_t bytes) {
 struct TexUpload;
 TexUpload* tex_of(ID3D12Resource* r);  // texture_upload.h
 void pending_tex(ID3D12Resource* r) {
-    if (t_pending.game && r) t_pending.tex = tex_of(r);
+    if (!t_pending.game || !r) return;
+    t_pending.tex = tex_of(r);
+    if (r->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) t_pending.res = r;
 }
 
 bool records_ready() {
@@ -1844,6 +1858,7 @@ bool begin_record(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real) {
     t_pending.address = 0;
     t_pending.cbv = 0;
     t_pending.tex = nullptr;
+    t_pending.res = nullptr;
     t_pending.realOk = idx < h->desc.NumDescriptors;
     t_pending.realSlot.ptr = (SIZE_T)(h->realCpuStart + idx * h->increment);
     real.ptr = (SIZE_T)(g_recCpu + (uint64_t)r * g_recInc);
@@ -1891,6 +1906,7 @@ void finish_record() {
     g_recAddr[p.r] = p.address;
     g_recCbv[p.r] = p.cbv;
     g_recTex[p.r] = p.tex;
+    g_recRes[p.r] = p.res;
     D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)p.r * g_recInc)};
     if (p.realOk) {
         g_pcDevice->CopyDescriptorsSimple(1, p.realSlot, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

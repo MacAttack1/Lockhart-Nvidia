@@ -66,6 +66,11 @@ void record_report(LONG64 presents) {
         if (v) o += snprintf(line + o, sizeof(line) - o, " %s %lld;", kRecNames[i], (long long)v);
     }
     lh::log("%s", line);
+    lh::log("record: game textures - %ld registered for upload, %ld without a console layout; named by lists at submission %lld; "
+            "uploaded %lld (%lld MB); unreadable %lld; disagreeing %lld; skipped as GPU-written %lld; still all zero %lld",
+            (long)g_texRegistered, (long)g_texRefused, (long long)g_texNamed, (long long)g_texUploads,
+            (long long)(g_texUploadBytes >> 20), (long long)g_texUnreadable, (long long)g_texMismatch, (long long)g_texSkippedGpu,
+            (long long)g_texZero);
     lh::log("record: descriptor tags read - found %lld, empty (zero) %lld, other bytes %lld, stale %lld, unreadable %lld; records %ld",
             (long long)g_tagStats[0], (long long)g_tagStats[1], (long long)g_tagStats[4], (long long)g_tagStats[2],
             (long long)g_tagStats[3], (long)g_recCount);
@@ -84,8 +89,16 @@ const char* res_text(ID3D12Resource* r, char* buf, size_t n) {
     snprintf(buf, n, "%llux%u fmt %d", (unsigned long long)d.Width, d.Height, (int)d.Format);
     return buf;
 }
+// The render targets the census saw (frame 3000's window): sampled after the frame (d3d12.cpp
+// Queue_PresentX), so the log tells which of them got anything drawn.
+ID3D12Resource* volatile g_censusRt[8];
+ID3D12Resource* census_rt(int i) { return i >= 0 && i < 8 ? g_censusRt[i] : nullptr; }
 bool census(ListState* s, const char* what, const char* extra) {
     if (g_census <= 0 || InterlockedDecrement(&g_census) < 0) return false;
+    for (int i = 0; i < 8 && s->rt0; i++) {
+        if (g_censusRt[i] == s->rt0) break;
+        if (!g_censusRt[i] && InterlockedCompareExchangePointer((void* volatile*)&g_censusRt[i], s->rt0, nullptr) == nullptr) break;
+    }
     const TranslatedPipeline* tp = s->pipeline ? translated_pipeline(s->pipeline) : nullptr;
     char a[64], b[64];
     lh::log("census: %s pso %p (%s%s) topo %u | %u RTs, rt0 %s %p%s, depth %s, viewport %.0f,%.0f %.0fx%.0f depth %.2f-%.2f, "
@@ -628,12 +641,12 @@ void census_detail(ListState* s, bool compute) {
         lh::log("census:   stage %u: %u user-data dwords, %zu root views; DXIL %zu bytes", (unsigned)b.shader->stage, b.userDataDwords,
                 b.views.size(), b.shader->dxil.size());
         {
-            // The host program itself, once per program (first 6): hex, 64 bytes a line, for offline
+            // The host program itself, once per program (first 24): hex, 64 bytes a line, for offline
             // disassembly (llvm-dis reads the DXIL part).
-            static const void* dumped[6] = {};
+            static const void* dumped[24] = {};
             bool seen = false;
             int slot = -1;
-            for (int k = 0; k < 6; k++) {
+            for (int k = 0; k < 24; k++) {
                 if (dumped[k] == b.shader) seen = true;
                 if (!dumped[k] && slot < 0) slot = k;
             }
@@ -709,6 +722,11 @@ void census_detail(ListState* s, bool compute) {
                     lh::log("census:       [%d] record %u: stride word 0x%08x, game address 0x%llx -> PC 0x%llx%s | game floats %s%g %g %g %g %g %g %g %g",
                             k, r, g_recStride[r], (unsigned long long)ga, (unsigned long long)(ga ? pc_gpu_address(ga) : 0),
                             g_recCbv[r] ? " (constant buffer)" : "", fr ? "" : "(unreadable) ", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+                    if (ID3D12Resource* tr = g_recRes[r]) {
+                        char tb[64];
+                        lh::log("census:         texture %p %s%s%s", (void*)tr, res_text(tr, tb, sizeof(tb)),
+                                g_recTex[r] ? " (contents from the game's memory)" : "", tr == g_presented ? " (the presented one)" : "");
+                    }
                     static volatile LONG cbvRows = 0;
                     if (g_recCbv[r] && InterlockedIncrement(&cbvRows) <= 24) {
                         // Its 16-byte rows (the first 24 such buffers; up to 32 rows each: the vertex

@@ -30,7 +30,8 @@ struct TexUpload {
 SRWLOCK g_texLock = SRWLOCK_INIT;
 std::unordered_map<ID3D12Resource*, TexUpload*> g_texByReal;
 volatile LONG g_texRegistered = 0, g_texRefused = 0;
-volatile LONG64 g_texUploads = 0, g_texUploadBytes = 0, g_texUnreadable = 0, g_texMismatch = 0, g_texSkippedGpu = 0;
+volatile LONG64 g_texUploads = 0, g_texUploadBytes = 0, g_texUnreadable = 0, g_texMismatch = 0, g_texSkippedGpu = 0, g_texNamed = 0,
+                g_texZero = 0;
 
 // CreatePlacedResourceX: a texture in separate GPU memory, `game` the game's description.
 void tex_register(ID3D12Resource* r, uint64_t address, const D3D12_RESOURCE_DESC& game) {
@@ -208,6 +209,7 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
         if (s) all.insert(s->textures.begin(), s->textures.end());
     }
     if (all.empty()) return;
+    InterlockedAdd64(&g_texNamed, (LONG64)all.size());
     ID3D12CommandAllocator* alloc = nullptr;
     ID3D12GraphicsCommandList* L = nullptr;
     std::vector<ID3D12Resource*> keep;
@@ -224,6 +226,7 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
             InterlockedIncrement64(&g_texUnreadable);
             continue;
         }
+        if (zero) InterlockedIncrement64(&g_texZero);
         if (zero || h == t->hash) continue;  // nothing written yet / nothing new
         if (!L) {
             const D3D12_COMMAND_LIST_TYPE type = q->desc.Type;

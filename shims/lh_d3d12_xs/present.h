@@ -250,6 +250,96 @@ void present_summary(Presenter& p, const D3D12_RESOURCE_DESC& d, const D3D12_PLA
 
 ID3D12Resource* volatile g_presented = nullptr;  // the PC resource last shown (census compares targets with it)
 
+// Diagnostic: what a texture (subresource 0) holds now - copied out on `queue` and waited for.
+// Logs the share of sampled texels that are not zero and, for 8-bit RGBA/BGRA, the average and
+// brightest colour and the average alpha. The resource must be in COMMON (where Lockhart leaves
+// everything between lists).
+void sample_texture(ID3D12CommandQueue* queue, ID3D12Resource* r, const char* label) {
+    if (!queue || !r || !g_pcDevice) return;
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1) {
+        lh::log("sample: %s %p is not a single-sample 2D texture (dim %d, %u samples)", label, (void*)r, (int)d.Dimension,
+                d.SampleDesc.Count);
+        return;
+    }
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT rows = 0;
+    UINT64 rowBytes = 0, bytes = 0;
+    g_pcDevice->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &rowBytes, &bytes);
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = bytes;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* rb = nullptr;
+    ID3D12CommandAllocator* al = nullptr;
+    ID3D12GraphicsCommandList* L = nullptr;
+    ID3D12Fence* f = nullptr;
+    const D3D12_COMMAND_LIST_TYPE type = queue->GetDesc().Type;
+    if (SUCCEEDED(g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                      __uuidof(ID3D12Resource), (void**)&rb)) &&
+        SUCCEEDED(g_pcDevice->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), (void**)&al)) &&
+        SUCCEEDED(g_pcDevice->CreateCommandList(0, type, al, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&L)) &&
+        SUCCEEDED(g_pcDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&f))) {
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = rb;
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint = fp;
+        from.pResource = r;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        L->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        L->Close();
+        ID3D12CommandList* one = L;
+        queue->ExecuteCommandLists(1, &one);
+        queue->Signal(f, 1);
+        if (f->GetCompletedValue() < 1) f->SetEventOnCompletion(1, nullptr);
+        uint8_t* m = nullptr;
+        D3D12_RANGE all{0, (SIZE_T)bytes};
+        if (SUCCEEDED(rb->Map(0, &all, (void**)&m)) && m) {
+            const UINT fmt = (UINT)d.Format;
+            const bool rgba8 = fmt == 27 || fmt == 28 || fmt == 29 || fmt == 87 || fmt == 88 || fmt == 90 || fmt == 91;
+            const UINT64 step = rowBytes / (fp.Footprint.Width ? fp.Footprint.Width : 1);  // bytes per column (blocks: per block column)
+            uint64_t n = 0, lit = 0, sum[4] = {}, top[4] = {};
+            for (UINT y = 0; y < rows; y += 8) {
+                const uint8_t* row = m + fp.Offset + (uint64_t)y * fp.Footprint.RowPitch;
+                const UINT cols = (UINT)(step ? rowBytes / step : 0);
+                for (UINT x = 0; x < cols; x += 8) {
+                    const uint8_t* t = row + (uint64_t)x * step;
+                    n++;
+                    bool any = false;
+                    for (UINT64 b = 0; b < step; b++) any |= t[b] != 0;
+                    lit += any;
+                    if (rgba8)
+                        for (int c = 0; c < 4; c++) {
+                            sum[c] += t[c];
+                            top[c] = t[c] > top[c] ? t[c] : top[c];
+                        }
+                }
+            }
+            D3D12_RANGE none{0, 0};
+            rb->Unmap(0, &none);
+            if (rgba8 && n)
+                lh::log("sample: %s %p (%llux%u fmt %u): %.1f%% of sampled texels not zero; average (%llu %llu %llu, alpha %llu), "
+                        "brightest (%llu %llu %llu, alpha %llu)", label, (void*)r, (unsigned long long)d.Width, d.Height, fmt,
+                        100.0 * lit / n, sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, top[0], top[1], top[2], top[3]);
+            else
+                lh::log("sample: %s %p (%llux%u fmt %u): %.1f%% of sampled texels not zero", label, (void*)r,
+                        (unsigned long long)d.Width, d.Height, fmt, n ? 100.0 * lit / n : 0.0);
+        }
+    } else {
+        lh::log("sample: %s %p - could not set up the copy", label, (void*)r);
+    }
+    if (f) f->Release();
+    if (L) L->Release();
+    if (al) al->Release();
+    if (rb) rb->Release();
+}
+
 void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd, void* xboxResource) {
     static const bool off = [] {
         char v[8] = {};
