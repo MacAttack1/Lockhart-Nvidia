@@ -78,16 +78,37 @@ void note_texture(ListState* s, void* t) {
     if (t) s->textures.insert(t);
 }
 
-// FNV-1a over 64 runs of 64 bytes spread over the memory; false if any is unreadable.
+// The game's memory at `src`, page by page where the whole cannot be read at once: pages that
+// are not mapped (a streamed texture holds memory for its smaller mips only, or its pages come
+// later) read as zeros. False if no page could be read.
+bool read_pages(uint8_t* dst, uint64_t src, size_t n) {
+    if (safe_read_bytes(dst, (const void*)src, n)) return true;
+    bool any = false;
+    for (size_t at = 0; at < n;) {
+        const size_t len = (size_t)((src + at + 4096) & ~4095ull) - (size_t)(src + at);
+        const size_t take = len < n - at ? len : n - at;
+        if (safe_read_bytes(dst + at, (const void*)(src + at), take)) any = true;
+        else memset(dst + at, 0, take);
+        at += take;
+    }
+    return any;
+}
+
+// FNV-1a over 64 runs of 64 bytes spread over the memory (unmapped runs count as their own
+// value); false if none is readable.
 bool tex_sample(const TexUpload* t, uint64_t* hash, bool* zero) {
     const uint64_t size = t->tex.size;
     uint64_t h = 1469598103934665603ull;
-    bool z = true;
+    bool z = true, readable = false;
     uint8_t buf[64];
     for (int i = 0; i < 64; i++) {
         const uint64_t n = size < 64 ? size : 64;
         const uint64_t off = size > 64 ? (size - 64) * (uint64_t)i / 63 : 0;
-        if (!safe_read_bytes(buf, (const void*)(t->address + off), (size_t)n)) return false;
+        if (!safe_read_bytes(buf, (const void*)(t->address + off), (size_t)n)) {
+            h = (h ^ 0xA5u) * 1099511628211ull;  // not mapped (yet)
+            continue;
+        }
+        readable = true;
         for (uint64_t k = 0; k < n; k++) {
             z = z && buf[k] == 0;
             h = (h ^ buf[k]) * 1099511628211ull;
@@ -95,7 +116,7 @@ bool tex_sample(const TexUpload* t, uint64_t* hash, bool* zero) {
     }
     *hash = h ? h : 1;
     *zero = z;
-    return true;
+    return readable;
 }
 
 // One texture's upload, recorded into `L` (an upload buffer kept in `keep` until the GPU ran it).
@@ -131,7 +152,7 @@ bool tex_upload(TexUpload* t, ID3D12GraphicsCommandList* L, std::vector<ID3D12Re
                 }
             }
     std::vector<uint8_t> tiled((size_t)t->tex.size);
-    if (!safe_read_bytes(tiled.data(), (const void*)t->address, tiled.size())) {
+    if (!read_pages(tiled.data(), t->address, tiled.size())) {
         InterlockedIncrement64(&g_texUnreadable);
         return false;
     }
@@ -268,4 +289,50 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
         alloc->Release();
     }
     for (ID3D12Resource* r : keep) r->Release();
+}
+
+// device #70 (SRV at an address): a texture view of memory that holds no PC texture - memory in
+// no resource (the game's small default textures: 1x1 views at 4 KB steps), or inside a buffer
+// (a pool the game places textures in). It gets its own PC texture, made once per (address,
+// description), whose contents come from that memory like any placed texture's (tex_register).
+SRWLOCK g_texAtLock = SRWLOCK_INIT;
+std::map<std::string, ID3D12Resource*> g_texAt;
+volatile LONG g_texAtMade = 0;
+ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game) {
+    if (!g_pcDevice || game.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || game.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN)
+        return nullptr;
+    char key[160];
+    snprintf(key, sizeof(key), "%llx/%d/%llu/%u/%u/%u/%d/%d/%x/%u", (unsigned long long)address, (int)game.Dimension,
+             (unsigned long long)game.Width, game.Height, game.DepthOrArraySize, game.MipLevels, (int)game.Format, (int)game.Layout,
+             (unsigned)game.Flags, game.SampleDesc.Count);
+    AcquireSRWLockShared(&g_texAtLock);
+    auto it = g_texAt.find(key);
+    ID3D12Resource* found = it == g_texAt.end() ? nullptr : it->second;
+    ReleaseSRWLockShared(&g_texAtLock);
+    if (found) return found;
+    D3D12_RESOURCE_DESC pc = game;
+    pc.Alignment = 0;
+    pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & 0x7F & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    host_texture_desc(pc);
+    pc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    ID3D12Resource* r = nullptr;
+    const HRESULT hr = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &pc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           __uuidof(ID3D12Resource), (void**)&r);
+    const LONG k = InterlockedIncrement(&g_texAtMade);
+    if (k <= 12 || (k & (k - 1)) == 0 || FAILED(hr))
+        lh::log("texture at address 0x%llx (dim %d, %llux%ux%u, mips %u, format %d, layout 0x%x): its own PC texture (%ld so far) -> 0x%08lX",
+                (unsigned long long)address, (int)game.Dimension, (unsigned long long)game.Width, game.Height, game.DepthOrArraySize,
+                game.MipLevels, (int)game.Format, (unsigned)game.Layout, k, (unsigned long)hr);
+    if (FAILED(hr)) return nullptr;
+    tex_register(r, address, game);
+    AcquireSRWLockExclusive(&g_texAtLock);
+    auto ins = g_texAt.emplace(key, r);
+    if (!ins.second) {  // another thread made it first
+        r->Release();
+        r = ins.first->second;
+    }
+    ReleaseSRWLockExclusive(&g_texAtLock);
+    return r;
 }

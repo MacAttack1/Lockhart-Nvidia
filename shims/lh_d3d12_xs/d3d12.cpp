@@ -378,6 +378,7 @@ void run_cbv_copies(void* list);  // record.h
 struct QueueData;
 void run_texture_uploads(QueueData* q, UINT n, void* const* lists);  // texture_upload.h
 void tex_register(ID3D12Resource* r, uint64_t address, const D3D12_RESOURCE_DESC& game);
+ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game);  // texture_upload.h
 // #35 ExecuteCommandLists2X(count, lists, token, flags)
 void WINAPI Queue_ExecuteCommandLists2X(void* self, UINT count, void* const* lists, uint64_t, UINT) {
     Queue_ExecuteCommandLists(self, count, lists);
@@ -2521,6 +2522,15 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         const char* why = nullptr;
         r = window_for(g_pcDevice, x->address, rd ? rd->Width : 1, &offset, &why);
         if (verbose && r) lh::log("  served by a window over the game's memory (offset 0x%llx)", (unsigned long long)offset);
+    }
+    // A texture view of memory with no PC texture behind it (none at all, or a buffer around
+    // it): a PC texture of its own, filled from that memory (texture_upload.h).
+    if (x->view.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && rd &&
+        (!r || r->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+        if (ID3D12Resource* own = tex_at_address(x->address, *rd)) {
+            r = own;
+            offset = 0;
+        }
     }
     if (!r) {
         if (verbose) lh::log("  address 0x%llx is not inside any known resource - view left empty", x->address);
