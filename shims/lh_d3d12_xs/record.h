@@ -611,7 +611,7 @@ uint32_t user_word(ListState* s, const TranslatedPipeline* tp, const RootArgs& a
 // Census detail for one draw: what each stage is given - its user-data words (with where each
 // comes from) and its root views (the game's address, the PC address it became, and the first
 // bytes the game has there).
-void census_detail(ListState* s, bool compute) {
+void census_detail(ListState* s, bool compute, ID3D12GraphicsCommandList* L = nullptr) {
     const TranslatedPipeline* tp = s->pipeline ? translated_pipeline(s->pipeline) : nullptr;
     if (!tp) return;
     const RootArgs& a = compute ? s->compute : s->graphics;
@@ -712,10 +712,18 @@ void census_detail(ListState* s, bool compute) {
                         d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[0] == 0x3156484C ? " (Lockhart record tag)" : "");
                 // Up to 4 descriptors of the table: each record's view (stride word, game address, PC
                 // address) and the first floats the game has at that address.
+                uint32_t kinds[3] = {};  // view_probe: raw buffer 1, 2D texture 2, constant buffer 3
                 for (int k = 0; k < 4; k++) {
                     uint32_t gen = 0;
                     const uint32_t r = read_tag(at + (uint64_t)k * h->increment, &gen);
                     if (r == UINT32_MAX) continue;
+                    if (k < 3) {
+                        if (g_recCbv[r]) kinds[k] = 3;
+                        else if (g_recRes[r] && g_recRes[r]->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                                 g_recRes[r]->GetDesc().DepthOrArraySize == 1 && g_recRes[r]->GetDesc().SampleDesc.Count == 1)
+                            kinds[k] = 2;
+                        else if (g_recStride[r] == 1) kinds[k] = 1;
+                    }
                     const uint64_t ga = g_recAddr[r];
                     float f[8] = {};
                     const bool fr = ga && safe_read_bytes(f, (const void*)ga, sizeof(f));
@@ -738,6 +746,14 @@ void census_detail(ListState* s, bool compute) {
                             lh::log("census:         row %2u: %g %g %g %g", row, q[0], q[1], q[2], q[3]);
                         }
                     }
+                }
+                // Ask the GPU what those slots give a shader (view_probe.h; logged after the frame).
+                if (L && !compute) {
+                    char what[160];
+                    char rb[64];
+                    snprintf(what, sizeof(what), "stage %u, table at PC index %u, rt0 %s%s", (unsigned)b.shader->stage, v >> 5,
+                             res_text(s->rt0, rb, sizeof(rb)), s->rt0 && s->rt0 == g_presented ? " (the presented one)" : "");
+                    view_probe(s, L, v >> 5, kinds, what);
                 }
                 // Descriptors 0-3 of the table that hold no tag: their bytes (a console descriptor
                 // the game wrote itself would show here).
@@ -841,7 +857,7 @@ void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i
     {
         char e[64];
         snprintf(e, sizeof(e), "DrawInstanced %u vertices x %u", verts, inst);
-        if (census(s, "draw", e)) census_detail(s, false);
+        if (census(s, "draw", e)) census_detail(s, false, rl(self));
     }
     if (!prepare(self, false)) return;
     rl(self)->DrawInstanced(verts, inst, v0, i0);
@@ -853,7 +869,7 @@ void WINAPI Rec_DrawIndexedInstanced(void* self, UINT idx, UINT inst, UINT start
     {
         char e[64];
         snprintf(e, sizeof(e), "DrawIndexedInstanced %u indices x %u%s", idx, inst, s->indexOk ? "" : " (no index buffer)");
-        if (census(s, "draw", e)) census_detail(s, false);
+        if (census(s, "draw", e)) census_detail(s, false, rl(self));
     }
     if (!s->indexOk) { rec(kSkipIndexBuffer); return; }
     if (!prepare(self, false)) return;
