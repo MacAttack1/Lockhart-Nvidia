@@ -134,6 +134,38 @@ bool read_pages(uint8_t* dst, uint64_t src, size_t n) {
     return any;
 }
 
+// census: a texture whose memory is not readable - the first 6 such get their pages described
+// (xmem) and the other resources the game placed over the same memory listed (an alias the GPU
+// writes, such as a buffer a decoder fills, would show here).
+void tex_investigate(void* p) {
+    const TexUpload* t = (const TexUpload*)p;
+    if (!t || t->last != 2) return;
+    static void* seen[6];
+    static volatile LONG n = 0;
+    for (void* q : seen)
+        if (q == p) return;
+    const LONG i = InterlockedIncrement(&n) - 1;
+    if (i >= 6) return;
+    seen[i] = p;
+    lh::log("census:           memory 0x%llx..0x%llx of this texture:", (unsigned long long)t->address,
+            (unsigned long long)(t->address + t->tex.size));
+    typedef void(WINAPI * DescribeFn)(const void*, uint64_t);
+    if (auto describe = (DescribeFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartDescribe"))
+        describe((void*)t->address, t->tex.size);
+    AcquireSRWLockShared(&g_gpuLock);
+    int shown = 0;
+    for (auto it = g_gpuRanges.lower_bound(t->address >= (64ull << 20) ? t->address - (64ull << 20) : 0);
+         it != g_gpuRanges.end() && it->first < t->address + t->tex.size && shown < 12; ++it) {
+        if (it->first + it->second.size <= t->address || !it->second.res) continue;
+        const D3D12_RESOURCE_DESC d = it->second.res->GetDesc();
+        lh::log("census:           also over it: resource %p at game 0x%llx (%llu bytes): dim %d, %llux%u, format %d, flags 0x%x%s",
+                (void*)it->second.res, (unsigned long long)it->first, (unsigned long long)it->second.size, (int)d.Dimension,
+                (unsigned long long)d.Width, d.Height, (int)d.Format, (unsigned)d.Flags, it->second.res == t->real ? " (itself)" : "");
+        shown++;
+    }
+    ReleaseSRWLockShared(&g_gpuLock);
+}
+
 // FNV-1a over 64 runs of 64 bytes spread over the memory (unmapped runs count as their own
 // value); false if none is readable.
 bool tex_sample(const TexUpload* t, uint64_t* hash, bool* zero) {

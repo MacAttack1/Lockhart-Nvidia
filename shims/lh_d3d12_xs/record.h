@@ -772,6 +772,7 @@ void census_detail(ListState* s, bool compute, ID3D12GraphicsCommandList* L = nu
                         tex_describe(g_recTex[r], td, sizeof(td));
                         lh::log("census:         texture %p %s%s | %s", (void*)tr, res_text(tr, tb, sizeof(tb)),
                                 tr == g_presented ? " (the presented one)" : "", td);
+                        if (g_recTex[r]) tex_investigate(g_recTex[r]);
                     }
                     static volatile LONG cbvRows = 0;
                     if (g_recCbv[r] && InterlockedIncrement(&cbvRows) <= 24) {
