@@ -3257,6 +3257,26 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
     }
     auto* tp = new TranslatedPipeline;
     tp->rects = rectGs != nullptr;
+    for (const StreamSub& sub : subs) {  // for the census: how the draws are rasterized and fed
+        char b[160];
+        if (sub.type == 10 || sub.type == 27 || sub.type == 28) {  // rasterizer (fill, cull, front ccw, ...)
+            uint32_t r[4] = {};
+            memcpy(r, s.data() + sub.payload, 16);
+            snprintf(b, sizeof(b), "fill %u cull %u frontCCW %u depth bias %d | ", r[0], r[1], r[2], (int)r[3]);
+            tp->state += b;
+        } else if (sub.type == 12) {  // input layout
+            D3D12_INPUT_LAYOUT_DESC il;
+            memcpy(&il, s.data() + sub.payload, sizeof(il));
+            tp->state += "inputs:";
+            for (UINT i = 0; i < il.NumElements && i < 8 && il.pInputElementDescs; i++) {
+                const D3D12_INPUT_ELEMENT_DESC& e = il.pInputElementDescs[i];
+                snprintf(b, sizeof(b), " %s%u fmt %d slot %u off %u", e.SemanticName ? e.SemanticName : "?", e.SemanticIndex,
+                         (int)e.Format, e.InputSlot, e.AlignedByteOffset);
+                tp->state += b;
+            }
+            tp->state += " | ";
+        }
+    }
     tp->titleRoot = titleRoot;
     tp->tables = root_tables_of(titleRoot);
     ID3D12RootSignature* root = host_root_signature(data<DeviceData>(self)->real, stages.data(), stages.size(), false, &tp->stages);

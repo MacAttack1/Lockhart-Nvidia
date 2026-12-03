@@ -472,15 +472,26 @@ void census_detail(ListState* s, bool compute) {
     const TranslatedPipeline* tp = s->pipeline ? translated_pipeline(s->pipeline) : nullptr;
     if (!tp) return;
     const RootArgs& a = compute ? s->compute : s->graphics;
+    if (!tp->state.empty()) lh::log("census:   pipeline: %s", tp->state.c_str());
     static const char* const kRoot[] = {"constants", "descriptor", "table", "imm-sampler", "res-heap", "smp-heap"};
     for (int i = 0; i < 4; i++) {
         const D3D12_VERTEX_BUFFER_VIEW& v = s->vb[i];
         if (!v.BufferLocation && !v.SizeInBytes) continue;
-        float f[6] = {};
-        const bool ok = v.BufferLocation && safe_read_bytes(f, (const void*)v.BufferLocation, sizeof(f));
-        lh::log("census:   vertex buffer %d: game 0x%llx -> PC 0x%llx, %u bytes, stride %u | game floats %s %g %g %g %g %g %g", i,
-                (unsigned long long)v.BufferLocation, (unsigned long long)s->vbPc[i], v.SizeInBytes, v.StrideInBytes,
-                ok ? "" : "(unreadable)", f[0], f[1], f[2], f[3], f[4], f[5]);
+        lh::log("census:   vertex buffer %d: game 0x%llx -> PC 0x%llx, %u bytes, stride %u", i, (unsigned long long)v.BufferLocation,
+                (unsigned long long)s->vbPc[i], v.SizeInBytes, v.StrideInBytes);
+        for (UINT k = 0; k < 4 && v.StrideInBytes && v.StrideInBytes <= 64; k++) {  // the first vertices, as floats and hex
+            uint32_t w[16] = {};
+            const UINT n = v.StrideInBytes / 4;
+            if (!v.BufferLocation || !safe_read_bytes(w, (const void*)(v.BufferLocation + (uint64_t)k * v.StrideInBytes), n * 4)) break;
+            char line[400];
+            size_t o = 0;
+            for (UINT j = 0; j < n && o + 40 < sizeof(line); j++) {
+                float fl;
+                memcpy(&fl, &w[j], 4);
+                o += (size_t)snprintf(line + o, sizeof(line) - o, " %g(%08x)", fl, w[j]);
+            }
+            lh::log("census:     vertex %u:%s", k, line);
+        }
     }
     for (const StageBinding& b : tp->stages) {
         if (!b.shader) continue;

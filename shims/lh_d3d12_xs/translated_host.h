@@ -36,6 +36,7 @@ struct TranslatedPipeline {
     bool rects = false;  // has the rectangle-list geometry stage (draws topology 17 as triangle lists)
     std::vector<uint32_t> tables;  // the title root signature's tables (d3d12.cpp root_tables)
     std::vector<StageBinding> stages;
+    std::string state;  // census: rasterizer, input layout (filled at creation)
 };
 
 SRWLOCK g_txLock = SRWLOCK_INIT;
