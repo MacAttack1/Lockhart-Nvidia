@@ -2479,6 +2479,27 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
     }
     v.Format = (DXGI_FORMAT)host_view_format(r, (UINT)v.Format, 'S');  // same PC format rules as #18
     fix_srv_plane(v);
+    if (v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        // A view past the end of the PC buffer removes the device. That happens where the game's
+        // memory is several PC buffers (a buffer over several runs of physical pages: the view of
+        // all 174 MB of its per-frame buffer met the first 27 MB run): cut at the buffer's end.
+        const UINT64 width = r->GetDesc().Width;
+        const UINT bytes = v.Buffer.StructureByteStride ? v.Buffer.StructureByteStride
+                         : (v.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4 : buffer_format_bytes(pc_format((UINT)v.Format));
+        if (bytes && (v.Buffer.FirstElement + v.Buffer.NumElements) * bytes > width) {
+            const UINT64 fit = width / bytes > v.Buffer.FirstElement ? width / bytes - v.Buffer.FirstElement : 0;
+            static volatile LONG cut = 0;
+            if (InterlockedIncrement(&cut) <= 10)
+                lh::log("  #70 view of %u x %u bytes from element %llu runs past the PC buffer (%llu bytes) - cut to %llu elements",
+                        v.Buffer.NumElements, bytes, (unsigned long long)v.Buffer.FirstElement, (unsigned long long)width,
+                        (unsigned long long)fit);
+            if (!fit) {
+                null_srv(data<DeviceData>(self)->real, x->view, h);
+                return;
+            }
+            v.Buffer.NumElements = (UINT)fit;
+        }
+    }
     {
         D3D12_RESOURCE_DESC have = r->GetDesc();
         if (!view_dimension_fits(have, (UINT)v.ViewDimension, false)) {
