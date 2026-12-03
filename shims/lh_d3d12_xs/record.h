@@ -596,7 +596,7 @@ void WINAPI Rec_ClearRenderTargetView(void* self, D3D12_CPU_DESCRIPTOR_HANDLE rt
     // draw lands on it.
     static const bool green = [] {
         char v[8] = {};
-        return GetEnvironmentVariableA("LH_DEBUG_PS", v, sizeof(v)) && v[0] == '1';
+        return GetEnvironmentVariableA("LH_DEBUG_PS", v, sizeof(v)) && (v[0] == '1' || v[0] == '2');
     }();
     static const FLOAT kGreen[4] = {0.0f, 1.0f, 0.0f, 1.0f};
     const UINT before = tracked_state(s, res);

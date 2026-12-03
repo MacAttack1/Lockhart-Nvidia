@@ -2979,15 +2979,36 @@ volatile LONG g_psoTotal = 0, g_psoReal = 0, g_psoStandIn = 0;
 // S_OK: *out is the pipeline. Anything else: not translatable here (caller falls back).
 // LH_DEBUG_PS=1: a pixel stage writing magenta to the pipeline's render targets (uint / sint
 // targets get the integer pattern 1, 0, 1, 1), compiled once per target layout; nullptr when off.
-const std::vector<uint8_t>* debug_pixel_stage(const std::vector<StreamSub>& subs, const std::vector<uint8_t>& s) {
-    static const bool on = [] {
+// LH_DEBUG_PS: 0 off, 1 magenta pixel stages, 2 also a vertex stage drawing one triangle over
+// the whole target from the vertex index alone (no geometry stage).
+int debug_level() {
+    static const int level = [] {
         char v[8] = {};
-        const bool o = GetEnvironmentVariableA("LH_DEBUG_PS", v, sizeof(v)) && v[0] == '1';
-        lh::log(o ? "LH_DEBUG_PS=1: every translated pixel stage writes magenta (diagnostic)"
-                  : "LH_DEBUG_PS is off: pixel stages are the game's (lockhart run ... --magenta turns it on)");
-        return o;
+        const int l = GetEnvironmentVariableA("LH_DEBUG_PS", v, sizeof(v)) && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0;
+        lh::log(l == 2   ? "LH_DEBUG_PS=2: magenta pixel stages, vertex stages draw a full-target triangle (diagnostic)"
+                : l == 1 ? "LH_DEBUG_PS=1: every translated pixel stage writes magenta (diagnostic)"
+                         : "LH_DEBUG_PS is off: pixel stages are the game's (lockhart run ... --magenta turns it on)");
+        return l;
     }();
-    if (!on) return nullptr;
+    return level;
+}
+const std::vector<uint8_t>* debug_vertex_stage() {
+    if (debug_level() != 2) return nullptr;
+    static std::vector<uint8_t> dxil;
+    static bool tried = false;
+    AcquireSRWLockExclusive(&g_rectLock);
+    if (!tried) {
+        tried = true;
+        std::string why;
+        dxil = rect_compile("float4 main(uint id : SV_VertexID) : SV_Position { float2 p = float2((id << 1) & 2, id & 2); "
+                            "return float4(p * float2(2, -2) + float2(-1, 1), 0.5, 1); }", 0, &why, "vs");
+        if (dxil.empty()) lh::log("LH_DEBUG_PS=2: compiling the triangle vertex stage failed: %s", why.c_str());
+    }
+    ReleaseSRWLockExclusive(&g_rectLock);
+    return dxil.empty() ? nullptr : &dxil;
+}
+const std::vector<uint8_t>* debug_pixel_stage(const std::vector<StreamSub>& subs, const std::vector<uint8_t>& s) {
+    if (!debug_level()) return nullptr;
     uint32_t fmts[8] = {}, count = 1;
     for (const StreamSub& sub : subs)
         if (sub.type == 15) {
@@ -3122,11 +3143,18 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
     // targets and the screen (so the game's shaders get wrong inputs - textures, views,
     // constants); still black means the draws themselves don't land.
     for (size_t i = 0; i < stages.size(); i++)
-        if (stages[i].visibility == D3D12_SHADER_VISIBILITY_PIXEL)
+        if (stages[i].visibility == D3D12_SHADER_VISIBILITY_PIXEL) {
             if (const std::vector<uint8_t>* dbg = debug_pixel_stage(subs, s)) {
                 D3D12_SHADER_BYTECODE bc{dbg->data(), dbg->size()};
                 memcpy(s.data() + codeAt[i], &bc, sizeof(bc));
             }
+        } else if (stages[i].visibility == D3D12_SHADER_VISIBILITY_VERTEX) {
+            if (const std::vector<uint8_t>* dbg = debug_vertex_stage()) {
+                D3D12_SHADER_BYTECODE bc{dbg->data(), dbg->size()};
+                memcpy(s.data() + codeAt[i], &bc, sizeof(bc));
+                rectGs = nullptr;  // the triangle needs no completing
+            }
+        }
     // Xbox-only pipeline flags are invalid on PC.
     for (const StreamSub& sub : subs)
         if (sub.type == 20) memset(s.data() + sub.payload, 0, 4);

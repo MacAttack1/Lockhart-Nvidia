@@ -9,7 +9,8 @@
 // Options:  --exe <name>   game executable (default game_scarlett_master.exe)
 //           --continue     unimplemented Xbox functions return 0 instead of stopping the game
 //           --trace        log every memory call (large log; for diagnosing memory problems)
-//           --magenta      every pixel shader paints magenta (diagnostic for a black screen; LH_DEBUG_PS=1)
+//           --magenta      every pixel shader paints magenta, clears paint green (black-screen diagnostic; LH_DEBUG_PS=1)
+//           --triangle     as --magenta, and every vertex shader draws one triangle over the whole target (LH_DEBUG_PS=2)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -314,7 +315,9 @@ static int run(const std::wstring& game, const std::wstring& exe, bool cont, boo
     SetEnvironmentVariableW(L"LH_XMEM_TRACE", trace ? L"1" : nullptr);
     wchar_t v[8] = {};
     if (GetEnvironmentVariableW(L"LH_DEBUG_PS", v, 8) && v[0] == L'1')
-        wprintf(L"Diagnostic on: every pixel shader paints magenta (--magenta / LH_DEBUG_PS=1)\n");
+        wprintf(L"Diagnostic on: every pixel shader paints magenta, clears paint green (--magenta)\n");
+    if (GetEnvironmentVariableW(L"LH_DEBUG_PS", v, 8) && v[0] == L'2')
+        wprintf(L"Diagnostic on: every draw is one magenta triangle over the whole target, clears paint green (--triangle)\n");
 
     std::wstring cmd = L"\"" + join(game, exe) + L"\"";
     STARTUPINFOW si{sizeof(si)};
@@ -373,6 +376,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--verbose") verbose = true;
         else if (a == L"--trace") trace = true;
         else if (a == L"--magenta") SetEnvironmentVariableW(L"LH_DEBUG_PS", L"1");
+        else if (a == L"--triangle") SetEnvironmentVariableW(L"LH_DEBUG_PS", L"2");
         else game = a;
     }
     if (cmdname.empty() || game.empty()) {
@@ -380,7 +384,7 @@ int wmain(int argc, wchar_t** argv) {
                 L"  lockhart selftest                 (tests Lockhart on this PC, no game needed)\n"
                 L"  lockhart install <game folder>\n"
                 L"  lockhart check   <game folder> [--verbose]\n"
-                L"  lockhart run     <game folder> [--continue] [--trace] [--magenta]\n"
+                L"  lockhart run     <game folder> [--continue] [--trace] [--magenta | --triangle]\n"
                 L"Options: --exe <name>  (default %s)\n", kDefaultExe);
         return 2;
     }
