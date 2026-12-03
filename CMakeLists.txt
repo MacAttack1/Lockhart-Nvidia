@@ -21,7 +21,16 @@ if(MSVC)
 endif()
 
 # ---- launcher
-add_executable(lockhart launcher/main.cpp launcher/selftest.cpp)
+# Its icon: ${LH_OUT}/lockhart.ico. `lockhart install` makes it from the game's own logo in the
+# dump (xbs_logo_*.png, never committed); until then a plain icon of Lockhart's own stands in.
+# Build again after an install to put the game's logo on lockhart.exe.
+if(NOT EXISTS ${LH_OUT}/lockhart.ico)
+  file(COPY ${CMAKE_SOURCE_DIR}/assets/lockhart_default.ico DESTINATION ${LH_OUT})
+  file(RENAME ${LH_OUT}/lockhart_default.ico ${LH_OUT}/lockhart.ico)
+endif()
+file(WRITE ${CMAKE_BINARY_DIR}/lockhart_icon.rc "1 ICON \"${LH_OUT}/lockhart.ico\"\n")
+add_executable(lockhart launcher/main.cpp launcher/selftest.cpp ${CMAKE_BINARY_DIR}/lockhart_icon.rc)
+target_link_libraries(lockhart PRIVATE windowscodecs ole32)
 set_target_properties(lockhart PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${LH_OUT}
                                           RUNTIME_OUTPUT_DIRECTORY_RELEASE ${LH_OUT}
                                           RUNTIME_OUTPUT_DIRECTORY_DEBUG ${LH_OUT})

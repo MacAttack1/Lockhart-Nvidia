@@ -76,6 +76,12 @@ HWND present_window(UINT width, UINT height) {
             wc.hInstance = GetModuleHandleW(nullptr);
             wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
             wc.lpszClassName = L"LockhartGameWindow";
+            // The game's logo as the window's icon: lockhart.ico, which `lockhart install` makes in
+            // the game folder (the process's current folder) from the dump's own xbs_logo_*.png.
+            std::wstring ico = lh::game_dir() + L"\\lockhart.ico";
+            wc.hIcon = (HICON)LoadImageW(nullptr, ico.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+            wc.hIconSm = (HICON)LoadImageW(nullptr, ico.c_str(), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                           GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE);
             RegisterClassExW(&wc);
             // 1280x720 client area (or the frame's, if smaller), centred on the primary screen.
             UINT cw = st->w < 1280 ? st->w : 1280, ch = st->w ? (UINT)((uint64_t)cw * st->h / st->w) : 720;
@@ -83,7 +89,7 @@ HWND present_window(UINT width, UINT height) {
             AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
             int ww = r.right - r.left, wh = r.bottom - r.top;
             int x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
-            st->out = CreateWindowExW(0, wc.lpszClassName, L"Lockhart", WS_OVERLAPPEDWINDOW, x > 0 ? x : 0, y > 0 ? y : 0,
+            st->out = CreateWindowExW(0, wc.lpszClassName, L"Americas", WS_OVERLAPPEDWINDOW, x > 0 ? x : 0, y > 0 ? y : 0,
                                       ww, wh, nullptr, nullptr, wc.hInstance, nullptr);
             if (st->out) {
                 ShowWindow(st->out, SW_SHOW);

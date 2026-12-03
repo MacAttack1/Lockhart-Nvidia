@@ -414,7 +414,7 @@ LONG64 census_sample_at();                                                      
 ID3D12Resource* res_real(void* xboxResource);
 // Video memory: what this process uses of the budget Windows gives it. Over budget, Windows
 // moves memory out of the GPU and the GPU's work crawls.
-void report_video_memory(LONG64 k) {
+IDXGIAdapter3* video_adapter() {
     static IDXGIAdapter3* a3 = [] {
         IDXGIAdapter3* out = nullptr;
         if (g_pcDevice)
@@ -424,6 +424,44 @@ void report_video_memory(LONG64 k) {
             }
         return out;
     }();
+    return a3;
+}
+// Room on the GPU for `bytes` more: what Windows' budget for this process leaves, keeping 15%
+// back for the game's render targets and Lockhart's own. Past it, copies of the game's memory go
+// to system memory, which the GPU reads over PCIe (slower, but past the budget Windows pages
+// video memory out and every frame crawls - a run went to 9 GB of a 5.2 GB budget loading the
+// world). VIctory keeps such copies in system memory the same way (memory-separation.md).
+// LH_SYSMEM_COPIES=0: never (all copies on the GPU, as before).
+volatile LONG64 g_sysCopies = 0, g_sysCopyBytes = 0;
+bool video_room(UINT64 bytes) {
+    static const bool on = [] {
+        char v[8] = {};
+        return !(GetEnvironmentVariableA("LH_SYSMEM_COPIES", v, sizeof(v)) && v[0] == '0');
+    }();
+    IDXGIAdapter3* a3 = video_adapter();
+    if (!on || !a3) return true;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (FAILED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) || !local.Budget) return true;
+    return local.CurrentUsage + bytes <= local.Budget / 100 * 85;
+}
+// Heap properties for a copy of the game's memory that shaders only sample: the GPU's memory
+// while there is room, else system memory the GPU reads (CUSTOM, no CPU access, pool L0 - on a
+// card with its own memory, the system's).
+D3D12_HEAP_PROPERTIES copy_heap(UINT64 bytes, bool gpuOnly) {
+    D3D12_HEAP_PROPERTIES hp{};
+    if (gpuOnly || video_room(bytes)) {
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        return hp;
+    }
+    hp.Type = D3D12_HEAP_TYPE_CUSTOM;
+    hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+    hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    InterlockedIncrement64(&g_sysCopies);
+    InterlockedAdd64(&g_sysCopyBytes, (LONG64)bytes);
+    return hp;
+}
+void report_video_memory(LONG64 k) {
+    IDXGIAdapter3* a3 = video_adapter();
     if (a3) {
         DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
         a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
@@ -432,10 +470,12 @@ void report_video_memory(LONG64 k) {
         if (k % 600 == 0 || local.CurrentUsage > local.Budget || (LONG64)g_separateCount != lastSep) {
             lastSep = (LONG64)g_separateCount;
             lh::log("video memory: %llu of %llu MB budget on the GPU%s, %llu MB in system memory; textures for views at an "
-                    "address %lld MB, separate copies of placed resources %lld (%lld MB)",
+                    "address %lld MB, separate copies of placed resources %lld (%lld MB); put in system memory for want of "
+                    "room on the GPU: %lld (%lld MB)",
                     (unsigned long long)(local.CurrentUsage >> 20), (unsigned long long)(local.Budget >> 20),
                     local.CurrentUsage > local.Budget ? " (OVER BUDGET)" : "", (unsigned long long)(shared.CurrentUsage >> 20),
-                    (long long)(g_texAtBytes >> 20), (long long)g_separateCount, (long long)(g_separateBytes >> 20));
+                    (long long)(g_texAtBytes >> 20), (long long)g_separateCount, (long long)(g_separateBytes >> 20),
+                    (long long)g_sysCopies, (long long)(g_sysCopyBytes >> 20));
         }
     }
 }
@@ -1608,11 +1648,14 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
         typedef void(WINAPI * DescribeFn)(const void*, uint64_t);
         if (auto describe = (DescribeFn)GetProcAddress(GetModuleHandleW(L"xmem.dll"), "LockhartDescribe"))
             describe((void*)address, desc->Width);
-        D3D12_HEAP_PROPERTIES hp = {};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC cd = pc;
         cd.Flags = (D3D12_RESOURCE_FLAGS)(cd.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
         if (cd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) cd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        // Render targets, depth and GPU-written (UAV) resources stay on the GPU; what shaders only
+        // read goes to system memory once the GPU's budget is used up (copy_heap).
+        const bool gpuOnly = (cd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0;
+        D3D12_HEAP_PROPERTIES hp = copy_heap(info.SizeInBytes, gpuOnly);
         D3D12_CLEAR_VALUE cv;
         hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_COMMON, host_clear(clear, cd, &cv),
                                           __uuidof(ID3D12Resource), (void**)&r);

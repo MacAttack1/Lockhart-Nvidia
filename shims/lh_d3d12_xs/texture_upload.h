@@ -484,13 +484,15 @@ ID3D12Resource* tex_pool_place(D3D12_RESOURCE_DESC pc, UINT64* bytes, HRESULT* w
     if (!g_texPoolHeap || at + info.SizeInBytes > kTexPoolHeap) {
         D3D12_HEAP_DESC hd{};
         hd.SizeInBytes = kTexPoolHeap;
-        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hd.Properties = copy_heap(kTexPoolHeap, false);  // system memory once the GPU's budget is used up
         hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
         ID3D12Heap* heap = nullptr;
         const HRESULT hr = g_pcDevice->CreateHeap(&hd, __uuidof(ID3D12Heap), (void**)&heap);
         const LONG n = InterlockedIncrement(&g_texPoolHeaps);
-        lh::log("texture at address: pool heap %ld (%llu MB) -> 0x%08lX", n, (unsigned long long)(kTexPoolHeap >> 20), (unsigned long)hr);
+        lh::log("texture at address: pool heap %ld (%llu MB, %s) -> 0x%08lX", n, (unsigned long long)(kTexPoolHeap >> 20),
+                hd.Properties.Type == D3D12_HEAP_TYPE_CUSTOM ? "system memory - no room left on the GPU" : "on the GPU",
+                (unsigned long)hr);
         if (FAILED(hr)) {
             ReleaseSRWLockExclusive(&g_texPoolLock);
             *why = hr;
@@ -534,8 +536,9 @@ ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game
     HRESULT hr = S_OK;
     ID3D12Resource* r = tex_pool_place(pc, &bytes, &hr);
     if (!r && SUCCEEDED(hr)) {
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        const bool gpuOnly = (pc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0;
+        D3D12_HEAP_PROPERTIES hp = copy_heap(g_pcDevice->GetResourceAllocationInfo(0, 1, &pc).SizeInBytes, gpuOnly);
         hr = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &pc, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                  __uuidof(ID3D12Resource), (void**)&r);
         if (SUCCEEDED(hr)) bytes = g_pcDevice->GetResourceAllocationInfo(0, 1, &pc).SizeInBytes;

@@ -18,6 +18,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <wincodec.h>
+#include <objbase.h>
 #include <cstdio>
 #include <cwctype>
 #include <set>
@@ -226,6 +228,106 @@ static int check_environment(const std::wstring& game) {
     return problems;
 }
 
+// ------------------------------------------------------------------ icon
+// The game's own logo from the dump (xbs_logo_*.png beside the exe) as an icon: 256, 64, 48, 32
+// and 16 pixels, each a PNG (Windows reads PNG icon images). Written to the game folder (the
+// game window's icon) and beside lockhart.exe (the next build puts it on the exe). Nothing of
+// the game's is committed or shipped: the icon is made on this PC from the user's own dump.
+static bool png_scaled(IWICImagingFactory* f, IWICBitmapSource* src, UINT size, std::vector<uint8_t>& out) {
+    IWICBitmapScaler* sc = nullptr;
+    IWICFormatConverter* cv = nullptr;
+    IStream* st = nullptr;
+    IWICBitmapEncoder* enc = nullptr;
+    IWICBitmapFrameEncode* fr = nullptr;
+    bool ok = SUCCEEDED(f->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(src, size, size, WICBitmapInterpolationModeFant)) &&
+              SUCCEEDED(f->CreateFormatConverter(&cv)) &&
+              SUCCEEDED(cv->Initialize(sc, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+              SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &st)) && SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+              SUCCEEDED(enc->Initialize(st, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) &&
+              SUCCEEDED(fr->Initialize(nullptr)) && SUCCEEDED(fr->SetSize(size, size));
+    if (ok) {
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        ok = SUCCEEDED(fr->SetPixelFormat(&fmt)) && SUCCEEDED(fr->WriteSource(cv, nullptr)) && SUCCEEDED(fr->Commit()) &&
+             SUCCEEDED(enc->Commit());
+    }
+    if (ok) {
+        HGLOBAL g = nullptr;
+        ok = SUCCEEDED(GetHGlobalFromStream(st, &g)) && g;
+        if (ok) {
+            STATSTG ss{};
+            st->Stat(&ss, STATFLAG_NONAME);
+            const uint8_t* p = (const uint8_t*)GlobalLock(g);
+            ok = p != nullptr;
+            if (ok) out.assign(p, p + (size_t)ss.cbSize.QuadPart);
+            GlobalUnlock(g);
+        }
+    }
+    if (fr) fr->Release();
+    if (enc) enc->Release();
+    if (st) st->Release();
+    if (cv) cv->Release();
+    if (sc) sc->Release();
+    return ok && !out.empty();
+}
+static void make_icon(const std::wstring& game) {
+    std::wstring logo;
+    for (const wchar_t* name : {L"xbs_logo_480.png", L"xbs_logo_store.png", L"xbs_logo_150.png", L"xbs_logo_44.png"})
+        if (exists(join(game, name))) {
+            logo = join(game, name);
+            break;
+        }
+    if (logo.empty()) {
+        wprintf(L"  note     no xbs_logo_*.png in the game folder - Lockhart keeps its plain icon\n");
+        return;
+    }
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* f = nullptr;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* fr = nullptr;
+    std::vector<std::vector<uint8_t>> pngs;
+    const UINT sizes[] = {256, 64, 48, 32, 16};
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+        SUCCEEDED(f->CreateDecoderFromFilename(logo.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &fr))) {
+        for (UINT s : sizes) {
+            std::vector<uint8_t> png;
+            if (!png_scaled(f, fr, s, png)) break;
+            pngs.push_back(std::move(png));
+        }
+    }
+    if (fr) fr->Release();
+    if (dec) dec->Release();
+    if (f) f->Release();
+    if (SUCCEEDED(init)) CoUninitialize();
+    if (pngs.size() != sizeof(sizes) / sizeof(sizes[0])) {
+        wprintf(L"  note     could not read %s as an image - Lockhart keeps its plain icon\n", logo.c_str());
+        return;
+    }
+    // ICONDIR, then an ICONDIRENTRY per image (width/height 0 means 256), then the images.
+    std::vector<uint8_t> ico;
+    auto u16 = [&](uint16_t v) { ico.push_back((uint8_t)v), ico.push_back((uint8_t)(v >> 8)); };
+    auto u32 = [&](uint32_t v) { u16((uint16_t)v), u16((uint16_t)(v >> 16)); };
+    u16(0), u16(1), u16((uint16_t)pngs.size());
+    uint32_t at = 6 + 16 * (uint32_t)pngs.size();
+    for (size_t i = 0; i < pngs.size(); i++) {
+        ico.push_back((uint8_t)(sizes[i] >= 256 ? 0 : sizes[i]));
+        ico.push_back((uint8_t)(sizes[i] >= 256 ? 0 : sizes[i]));
+        ico.push_back(0), ico.push_back(0);
+        u16(1), u16(32);
+        u32((uint32_t)pngs[i].size()), u32(at);
+        at += (uint32_t)pngs[i].size();
+    }
+    for (auto& p : pngs) ico.insert(ico.end(), p.begin(), p.end());
+    int written = 0;
+    for (const std::wstring& to : {join(game, L"lockhart.ico"), join(exe_dir(), L"lockhart.ico")}) {
+        HANDLE h = CreateFileW(to.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD w = 0;
+        if (h != INVALID_HANDLE_VALUE && WriteFile(h, ico.data(), (DWORD)ico.size(), &w, nullptr) && w == ico.size()) written++;
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    wprintf(L"  icon     made from %s (%d of 2 places) - build once more to put it on lockhart.exe\n", logo.c_str(), written);
+}
+
 // ------------------------------------------------------------------ install
 static int install(const std::wstring& game) {
     std::wstring src = join(exe_dir(), L"shims");
@@ -296,6 +398,7 @@ static int install(const std::wstring& game) {
         }
         copied++;
     }
+    make_icon(game);
     HANDLE h = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     wprintf(L"Installed %d Lockhart DLLs into %s\n", copied, game.c_str());

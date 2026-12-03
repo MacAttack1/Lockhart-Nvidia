@@ -257,6 +257,9 @@ inline LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
         log("  rsi=%016llx rdi=%016llx r8 =%016llx r9 =%016llx", c.Rsi, c.Rdi, c.R8, c.R9);
         log("  rsp=%016llx rbp=%016llx", c.Rsp, c.Rbp);
         investigate(c);
+        // The instructions around the fault, to disassemble from the log (the game's code is not
+        // in the minidump).
+        if (code != EXCEPTION_BREAKPOINT) dump_memory("code at rip-0x40", c.Rip - 0x40, 0x80);
     }
     log("  stack:");
     log_stack(*ep->ContextRecord);
