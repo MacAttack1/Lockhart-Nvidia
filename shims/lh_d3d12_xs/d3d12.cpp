@@ -2717,6 +2717,109 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
     check_removed_after("#70 CreateShaderResourceView (at address)", &v, sizeof(v), r);
 }
 
+// device #71 (Xbox): the same for an unordered access view - (resource desc of the memory,
+// { the UAV desc; GPU address @0x28; the counter's GPU address @0x30 }, destination). Seen from
+// game+0x511f267 (several threads at once, entering the story). xcl-dev/xcl hle/d3d12x/real.rs
+// dev_create_uav_at_x reads the same layout; VIctory descriptor.rs create_placed_uav takes
+// the same slot (0x238).
+struct XboxUavDescWithAddress {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC view;
+    uint64_t address;
+    uint64_t counter;
+};
+static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) == 0x28, "the address follows the UAV desc at +0x28");
+void WINAPI Device_CreateUnorderedAccessViewAtAddress(void* self, const D3D12_RESOURCE_DESC* rd,
+                                                       const XboxUavDescWithAddress* x, uint64_t dest) {
+    static volatile LONG n = 0;
+    const bool verbose = InterlockedIncrement(&n) <= 30;
+    if (verbose && x && rd)
+        lh::log("device #71 UAV at address 0x%llx, counter 0x%llx (memory: dim %d, %llu bytes; view: format %d, dimension %d)",
+                (unsigned long long)x->address, (unsigned long long)x->counter, (int)rd->Dimension, rd->Width,
+                (int)x->view.Format, (int)x->view.ViewDimension);
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    if (!x || !dest_ok(dest, h, "UAV (#71)", true)) return;
+    ID3D12Device* dev = data<DeviceData>(self)->real;
+    const bool buffer = x->view.ViewDimension == D3D12_UAV_DIMENSION_BUFFER;
+    if (buffer) {
+        const bool raw = (x->view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        const UINT f = pc_format((UINT)x->view.Format);
+        const UINT bytes = x->view.Buffer.StructureByteStride ? x->view.Buffer.StructureByteStride : raw ? 4 : buffer_format_bytes(f);
+        pending_view_info(stride_word(f, x->view.Buffer.StructureByteStride, raw), x->address + x->view.Buffer.FirstElement * bytes);
+    }
+    uint64_t offset = 0;
+    ID3D12Resource* r = x->address ? resource_at(x->address, &offset) : nullptr;
+    if (!r && buffer && x->address) {
+        const char* why = nullptr;
+        r = window_for(g_pcDevice, x->address, rd ? rd->Width : 1, &offset, &why);
+        if (verbose && r) lh::log("  served by a window over the game's memory (offset 0x%llx)", (unsigned long long)offset);
+    }
+    if (!r || (!buffer && r->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
+        // A texture UAV needs a PC texture made for unordered access at that address; memory with
+        // none (or only a buffer over it) gets a null view, as the console's would read zeros.
+        static volatile LONG empty = 0;
+        if (InterlockedIncrement(&empty) <= 12)
+            lh::log("  #71: address 0x%llx holds no %s the GPU can write through a UAV - null view", (unsigned long long)x->address,
+                    buffer ? "PC buffer" : "PC texture");
+        null_uav(dev, x->view, h);
+        return;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC v = x->view;
+    if (offset) {
+        if (!buffer) {
+            if (verbose) lh::log("  texture UAV at offset 0x%llx inside a resource - null view", (unsigned long long)offset);
+            null_uav(dev, x->view, h);
+            return;
+        }
+        if (!shift_buffer_view(v.Buffer.FirstElement, offset, v.Buffer.StructureByteStride,
+                               (v.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0, (UINT)pc_format((UINT)v.Format))) {
+            null_uav(dev, x->view, h);
+            return;
+        }
+    }
+    v.Format = (DXGI_FORMAT)host_view_format(r, (UINT)v.Format, 'U');  // same PC format rules as #19
+    // The counter: a buffer at its own address (none when 0). PC wants no offset without one.
+    ID3D12Resource* counter = nullptr;
+    if (buffer) {
+        v.Buffer.CounterOffsetInBytes = 0;
+        if (x->counter) {
+            uint64_t co = 0;
+            counter = resource_at(x->counter, &co);
+            if (counter && counter->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && co % 4 == 0)
+                v.Buffer.CounterOffsetInBytes = co;
+            else
+                counter = nullptr;
+        }
+    }
+    {
+        const D3D12_RESOURCE_DESC have = r->GetDesc();
+        if (buffer) {
+            // Cut at the PC buffer's end, as #70 does (past it removes the device).
+            const UINT bytes = v.Buffer.StructureByteStride ? v.Buffer.StructureByteStride
+                             : (v.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? 4 : buffer_format_bytes(pc_format((UINT)v.Format));
+            if (bytes && (v.Buffer.FirstElement + v.Buffer.NumElements) * bytes > have.Width) {
+                const UINT64 fit = have.Width / bytes > v.Buffer.FirstElement ? have.Width / bytes - v.Buffer.FirstElement : 0;
+                if (!fit) {
+                    null_uav(dev, x->view, h);
+                    return;
+                }
+                v.Buffer.NumElements = (UINT)fit;
+            }
+        }
+        if (!view_dimension_fits(have, (UINT)v.ViewDimension, true)) {
+            note_bad_view("#71 UAV", have, v);
+            null_uav(dev, x->view, h);
+            return;
+        }
+        if (const char* why = uav_problem(have, v)) {
+            note_view_problem("#71 UAV", why, have);
+            null_uav(dev, x->view, h);
+            return;
+        }
+    }
+    dev->CreateUnorderedAccessView(r, counter, &v, h);
+    check_removed_after("#71 CreateUnorderedAccessView (at address)", &v, sizeof(v), r);
+}
+
 // device #25 GetResourceAllocationInfo(visibleMask, count, descs) -> struct (Xbox ABI: the
 // result pointer comes first, then the device). The game sizes and aligns its own memory with
 // this before placing resources there (#133), and sizes its texture streaming with it: the
@@ -4151,6 +4254,7 @@ extern "C" HRESULT WINAPI lh_D3D12XboxCreateDevice(void* adapter, const void* pa
         vt[23] = (void*)&Device_CopyDescriptors;
         vt[24] = (void*)&Device_CopyDescriptorsSimple;
         vt[70] = (void*)&Device_CreateShaderResourceViewAtAddress;
+        vt[71] = (void*)&Device_CreateUnorderedAccessViewAtAddress;
         vt[25] = (void*)&Device_GetResourceAllocationInfo;
         vt[61] = (void*)&Device_CreateSamplerX;
         vt[86] = (void*)&Device_CreatePipelineState;

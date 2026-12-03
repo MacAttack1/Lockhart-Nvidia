@@ -181,10 +181,34 @@ void tex_investigate(void* p) {
     ReleaseSRWLockShared(&g_gpuLock);
 }
 
+// Textures up to this size are hashed whole: 64 samples of 64 bytes see 4 KB of a 4 MB glyph
+// atlas (2048x2048 A8 at 0xd615a0000, uploaded once and then "unchanged" while the text drawn
+// from it came out garbled) - the game rasterizes glyphs into it a few at a time.
+constexpr uint64_t kWholeHash = 16ull << 20;
+// Every byte of [address, +size) (unreadable pages as zeros, read_pages), 8 at a time; false if
+// none is readable.
+bool tex_hash_whole(const TexUpload* t, uint64_t* hash, bool* zero) {
+    static thread_local std::vector<uint8_t> buf;
+    const size_t size = (size_t)t->tex.size;
+    buf.resize((size + 7) & ~(size_t)7);
+    std::fill(buf.begin() + size, buf.end(), 0);
+    if (!read_pages(buf.data(), t->address, size)) return false;
+    uint64_t h = 0x9E3779B97F4A7C15ull, any = 0;
+    const uint64_t* w = (const uint64_t*)buf.data();
+    for (size_t i = 0, n = buf.size() / 8; i < n; i++) {
+        any |= w[i];
+        h = (h ^ w[i]) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 29;
+    }
+    *hash = h ? h : 1;
+    *zero = any == 0;
+    return true;
+}
 // FNV-1a over 64 runs of 64 bytes spread over the memory (unmapped runs count as their own
-// value); false if none is readable.
+// value); false if none is readable. Textures up to kWholeHash are hashed whole instead.
 bool tex_sample(const TexUpload* t, uint64_t* hash, bool* zero) {
     const uint64_t size = t->tex.size;
+    if (size <= kWholeHash) return tex_hash_whole(t, hash, zero);
     uint64_t h = 1469598103934665603ull;
     bool z = true, readable = false;
     uint8_t buf[64];
@@ -352,7 +376,10 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
         t->last = zero ? 3 : h == t->hash ? 4 : t->last;
         {
             const bool same = zero || h == t->hash;
-            const LONG c = same ? (t->calm < (zero ? 3 : 6) ? t->calm + 1 : (zero ? 3 : 6)) : 0;
+            // At most 8 frames apart for memory still zero or textures up to 4 MB (glyph atlases
+            // and other memory the game draws into), 64 for the rest.
+            const LONG cap = zero || t->tex.size <= (4ull << 20) ? 3 : 6;
+            const LONG c = same ? (t->calm < cap ? t->calm + 1 : cap) : 0;
             t->calm = c;
             t->nextAt = frame + (1ll << c);
         }
