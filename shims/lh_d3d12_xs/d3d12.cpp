@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -342,7 +343,7 @@ void present_frame(ID3D12CommandQueue* queue, const D3D12_COMMAND_QUEUE_DESC& qd
 HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const void*) {
     LONG64 k = InterlockedIncrement64(&g_presents);
     report_removed("PresentX");  // cheap when the device is fine
-    if (k == 1 || k == 60 || k == 600 || k % 3600 == 0) {
+    if (k == 1 || k == 60 || k == 600 || k == 3000 || k % 3600 == 0) {
         lh::log("queue #32 PresentX #%lld (%u planes)", (long long)k, planes);
         record_report(k);
     }
@@ -362,6 +363,9 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
 HRESULT WINAPI Queue_Signal2X(void* self, void* fence, UINT64 value, const void*, const void*) { return Queue_Signal(self, fence, value); }
 void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists);
 void run_cbv_copies(void* list);  // record.h
+struct QueueData;
+void run_texture_uploads(QueueData* q, UINT n, void* const* lists);  // texture_upload.h
+void tex_register(ID3D12Resource* r, uint64_t address, const D3D12_RESOURCE_DESC& game);
 // #35 ExecuteCommandLists2X(count, lists, token, flags)
 void WINAPI Queue_ExecuteCommandLists2X(void* self, UINT count, void* const* lists, uint64_t, UINT) {
     Queue_ExecuteCommandLists(self, count, lists);
@@ -546,6 +550,8 @@ void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists
     QueueData* q = data<QueueData>(self);
     // The constant buffers the lists' tables name, as the game has them now (record.h).
     for (UINT i = 0; i < n; i++) run_cbv_copies(lists[i]);
+    // The game textures they sample, where the game's memory of them changed (texture_upload.h).
+    run_texture_uploads(q, n, lists);
     q->real->ExecuteCommandLists(n, real);
     // With the game's work on the GPU (record.h), its bottom-of-pipe writes below tell it that
     // work is finished - so it must be: wait for the submission first (VIctory waits for every
@@ -1462,6 +1468,8 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
             report_removed("CreatePlacedResourceX");
             return hr;
         }
+        // A texture: its contents come from the game's memory when lists sample it (texture_upload.h).
+        tex_register(r, address, *desc);
     }
     void* obj = lh::make_probe_object("ID3D12Resource (Xbox)", g_resourceVt, sizeof(ResourceData));
     if (!obj) {
@@ -1689,11 +1697,13 @@ struct PendingRecord {
     uint32_t stride;   // the view's SLOT_STRIDES word (pending_view_info)
     uint64_t address;  // the game address the view starts at
     uint32_t cbv;      // a constant buffer view: its size in bytes (pending_cbv); 0 otherwise
+    void* tex;         // a view of a game texture: its TexUpload (pending_tex)
 };
 thread_local PendingRecord t_pending;
 uint32_t g_recStride[kRecords];
 uint64_t g_recAddr[kRecords];
 uint32_t g_recCbv[kRecords];  // constant buffer views: bytes from g_recAddr (record.h makes them per table)
+void* g_recTex[kRecords];     // views of game textures: their TexUpload (texture_upload.h)
 
 // ---- the translated shaders' host tables (VIctory victory-shader emit/shader.rs) -----------
 // The console's buffer descriptor holds the element stride and the buffer's address; the
@@ -1769,6 +1779,11 @@ void pending_view_info(uint32_t stride, uint64_t address) {
 void pending_cbv(uint32_t bytes) {
     if (t_pending.game) t_pending.cbv = bytes;
 }
+struct TexUpload;
+TexUpload* tex_of(ID3D12Resource* r);  // texture_upload.h
+void pending_tex(ID3D12Resource* r) {
+    if (t_pending.game && r) t_pending.tex = tex_of(r);
+}
 
 bool records_ready() {
     static bool ok = [] {
@@ -1828,6 +1843,7 @@ bool begin_record(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real) {
     t_pending.stride = 0;
     t_pending.address = 0;
     t_pending.cbv = 0;
+    t_pending.tex = nullptr;
     t_pending.realOk = idx < h->desc.NumDescriptors;
     t_pending.realSlot.ptr = (SIZE_T)(h->realCpuStart + idx * h->increment);
     real.ptr = (SIZE_T)(g_recCpu + (uint64_t)r * g_recInc);
@@ -1874,6 +1890,7 @@ void finish_record() {
     g_recStride[p.r] = p.stride;
     g_recAddr[p.r] = p.address;
     g_recCbv[p.r] = p.cbv;
+    g_recTex[p.r] = p.tex;
     D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)p.r * g_recInc)};
     if (p.realOk) {
         g_pcDevice->CopyDescriptorsSimple(1, p.realSlot, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2238,6 +2255,7 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
         }
     }
     ID3D12Resource* rr = res_real(res);
+    pending_tex(rr);
     if (use && use->ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
         if (use != &pc) { pc = *use; use = &pc; }
         fix_srv_plane(pc);
@@ -2483,6 +2501,7 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         if (verbose) lh::log("  address 0x%llx is not inside any known resource - view left empty", x->address);
         return;
     }
+    pending_tex(r);
     D3D12_SHADER_RESOURCE_VIEW_DESC v = x->view;
     if (offset) {
         if (v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
@@ -3109,6 +3128,7 @@ std::vector<uint8_t>* pc_container(const uint8_t* src, size_t size) {
 }
 
 #include "translated_host.h"
+#include "texture_upload.h"
 #include "record.h"
 #include "rect_gs_compile.h"
 
@@ -3294,6 +3314,12 @@ HRESULT create_translated_graphics(void* self, const D3D12_PIPELINE_STATE_STREAM
             uint32_t r[4] = {};
             memcpy(r, s.data() + sub.payload, 16);
             snprintf(b, sizeof(b), "fill %u cull %u frontCCW %u depth bias %d | ", r[0], r[1], r[2], (int)r[3]);
+            tp->state += b;
+        } else if (sub.type == 8) {  // blend: render target 0 (enable, src, dest, op, alpha src/dest/op, write mask)
+            uint32_t w[12] = {};
+            memcpy(w, s.data() + sub.payload, 48);
+            snprintf(b, sizeof(b), "blend rt0 %s %u %u op %u | alpha %u %u op %u | mask 0x%x | ", w[2] ? "on" : "off", w[4], w[5], w[6],
+                     w[7], w[8], w[9], w[11] & 0xff);
             tp->state += b;
         } else if (sub.type == 12) {  // input layout
             D3D12_INPUT_LAYOUT_DESC il;

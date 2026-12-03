@@ -57,7 +57,8 @@ void rec(RecCounter c, LONG64 n = 1) { InterlockedAdd64(&g_rec[c], n); }
 volatile LONG g_census = 0;  // census(): draws left to describe
 void record_report(LONG64 presents) {
     if (!recording_on()) return;
-    if (presents == 600) InterlockedExchange(&g_census, 60);  // the next 60 draws, dispatches and clears in detail
+    if (presents == 600) InterlockedExchange(&g_census, 60);   // the next 60 draws, dispatches and clears in detail
+    if (presents == 3000) InterlockedExchange(&g_census, 40);  // and once more later, past start-up
     char line[1600];
     int o = snprintf(line, sizeof(line), "record (after %lld frames):", (long long)presents);
     for (int i = 0; i < kRecCounters && o < (int)sizeof(line) - 80; i++) {
@@ -506,6 +507,7 @@ void mirror_table(ListState* s, HeapData* h, uint64_t base, uint64_t pcBase, uin
             made[p] = 0;  // the slot shows the ring, not the record
             continue;
         }
+        note_texture(s, g_recTex[r]);  // its contents, at submission (texture_upload.h)
         if (made[p] == key) continue;
         g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(h->realCpuStart + p * h->increment)},
                                           {(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1002,6 +1004,7 @@ void WINAPI Rec_CopyTextureRegion(void* self, const D3D12_TEXTURE_COPY_LOCATION*
     };
     place(d, dst->pResource);
     place(c, src->pResource);
+    tex_gpu_written(d.pResource);  // its contents are the GPU's now, not the game's memory
     if ((d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && d.PlacedFootprint.Offset % 512) ||
         (c.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && c.PlacedFootprint.Offset % 512)) {
         rec(kSkipCopyMismatch);
@@ -1045,6 +1048,7 @@ void WINAPI Rec_CopyResource(void* self, void* dst, void* src) {
         rec(kSkipCopyMismatch);
         return;
     }
+    tex_gpu_written(d);  // its contents are the GPU's now, not the game's memory
     ID3D12GraphicsCommandList* L = rl(self);
     const UINT bd = tracked_state(s, d), bs = tracked_state(s, c);
     move_to(s, L, d, D3D12_RESOURCE_STATE_COPY_DEST);

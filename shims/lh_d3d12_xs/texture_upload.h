@@ -1,0 +1,268 @@
+// Included inside d3d12.cpp's anonymous namespace (after command_list.h, before record.h).
+//
+// The game's textures get their contents.
+//
+// A console texture is its memory: the game (or DirectStorage on its behalf) writes the texels,
+// in the console's tiled layout, at the address it placed the texture at. A PC texture cannot be
+// placed over that memory (the layouts differ), so CreatePlacedResourceX gives it separate GPU
+// memory - which nothing filled: every texture the game sampled read zeros, and anything drawn
+// with one came out black or invisible.
+//
+// Here (VIctory texture.rs does the same, with more machinery): every texture the game samples
+// through a descriptor table is noted by the list that names it (record.h mirror_table). When the
+// list is submitted, the texture's memory is sampled (64 places); when that changed since the
+// texture was last uploaded, and is not all zero, the whole texture is read from the game's
+// memory, detiled with its console layout (common/xtexture.h, checked against VIctory's) and
+// copied into the PC texture before the game's lists run.
+// Not uploaded: render targets, depth and UAV textures (the GPU writes those), and textures a
+// list copied into on the GPU (the game's memory is not where their contents are then).
+// Lockhart never releases a resource it made (no Release hook), so the PC resource pointers
+// that key this registry are never reused.
+struct TexUpload {
+    ID3D12Resource* real;
+    uint64_t address;     // the game's memory of the texture
+    lh::xtex::Texture tex;    // its console layout
+    SRWLOCK lock;         // zero (new TexUpload{}) is SRWLOCK_INIT
+    uint64_t hash;        // sample hash of the memory last uploaded (0: never)
+    volatile LONG gpuWritten;
+    volatile LONG logged;
+};
+SRWLOCK g_texLock = SRWLOCK_INIT;
+std::unordered_map<ID3D12Resource*, TexUpload*> g_texByReal;
+volatile LONG g_texRegistered = 0, g_texRefused = 0;
+volatile LONG64 g_texUploads = 0, g_texUploadBytes = 0, g_texUnreadable = 0, g_texMismatch = 0, g_texSkippedGpu = 0;
+
+// CreatePlacedResourceX: a texture in separate GPU memory, `game` the game's description.
+void tex_register(ID3D12Resource* r, uint64_t address, const D3D12_RESOURCE_DESC& game) {
+    if (!r || game.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
+    if (game.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        return;
+    auto* t = new TexUpload{};
+    t->real = r;
+    t->address = address;
+    const D3D12_RESOURCE_DESC pd = r->GetDesc();
+    const UINT arr = pd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : pd.DepthOrArraySize;
+    bool ok = lh::console_texture(game, t->tex) && !t->tex.planes.empty();
+    for (const lh::xtex::Plane& p : t->tex.planes)
+        ok = ok && p.layout.mips.size() == pd.MipLevels && p.layout.slices >= arr && p.layout.addressable();
+    if (!ok) {
+        LONG k = InterlockedIncrement(&g_texRefused);
+        if (k <= 8 || (k & (k - 1)) == 0)
+            lh::log("texture upload: no console layout for a texture (%ld so far): dim %d, %llux%ux%u, mips %u, format %d, "
+                    "layout 0x%x - its contents stay empty", k, (int)game.Dimension, (unsigned long long)game.Width, game.Height,
+                    game.DepthOrArraySize, game.MipLevels, (int)game.Format, (unsigned)game.Layout);
+        delete t;
+        return;
+    }
+    AcquireSRWLockExclusive(&g_texLock);
+    g_texByReal[r] = t;
+    ReleaseSRWLockExclusive(&g_texLock);
+    InterlockedIncrement(&g_texRegistered);
+}
+TexUpload* tex_of(ID3D12Resource* r) {
+    if (!r) return nullptr;
+    AcquireSRWLockShared(&g_texLock);
+    auto it = g_texByReal.find(r);
+    TexUpload* t = it == g_texByReal.end() ? nullptr : it->second;
+    ReleaseSRWLockShared(&g_texLock);
+    return t;
+}
+// record.h: a list copies into `r` on the GPU.
+void tex_gpu_written(ID3D12Resource* r) {
+    if (TexUpload* t = tex_of(r)) InterlockedExchange(&t->gpuWritten, 1);
+}
+// record.h mirror_table: list `s` names texture `t` in a table.
+void note_texture(ListState* s, void* t) {
+    if (t) s->textures.insert(t);
+}
+
+// FNV-1a over 64 runs of 64 bytes spread over the memory; false if any is unreadable.
+bool tex_sample(const TexUpload* t, uint64_t* hash, bool* zero) {
+    const uint64_t size = t->tex.size;
+    uint64_t h = 1469598103934665603ull;
+    bool z = true;
+    uint8_t buf[64];
+    for (int i = 0; i < 64; i++) {
+        const uint64_t n = size < 64 ? size : 64;
+        const uint64_t off = size > 64 ? (size - 64) * (uint64_t)i / 63 : 0;
+        if (!safe_read_bytes(buf, (const void*)(t->address + off), (size_t)n)) return false;
+        for (uint64_t k = 0; k < n; k++) {
+            z = z && buf[k] == 0;
+            h = (h ^ buf[k]) * 1099511628211ull;
+        }
+    }
+    *hash = h ? h : 1;
+    *zero = z;
+    return true;
+}
+
+// One texture's upload, recorded into `L` (an upload buffer kept in `keep` until the GPU ran it).
+// False: nothing recorded.
+bool tex_upload(TexUpload* t, ID3D12GraphicsCommandList* L, std::vector<ID3D12Resource*>& keep) {
+    const D3D12_RESOURCE_DESC pd = t->real->GetDesc();
+    const UINT mips = pd.MipLevels;
+    const UINT arr = pd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : pd.DepthOrArraySize;
+    const UINT planes = (UINT)t->tex.planes.size();
+    const UINT subs = mips * arr * planes;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(subs);
+    std::vector<UINT> rows(subs);
+    std::vector<UINT64> rowBytes(subs);
+    UINT64 total = 0;
+    g_pcDevice->GetCopyableFootprints(&pd, 0, subs, 0, fp.data(), rows.data(), rowBytes.data(), &total);
+    if (!total || total == UINT64_MAX) return false;
+    // Each subresource's rows must be what the console layout holds (same element size and count).
+    for (UINT pl = 0; pl < planes; pl++)
+        for (UINT a = 0; a < arr; a++)
+            for (UINT m = 0; m < mips; m++) {
+                const UINT s = m + a * mips + pl * mips * arr;
+                const lh::xtex::Layout& lo = t->tex.planes[pl].layout;
+                const lh::xtex::Mip& mm = lo.mips[m];
+                if (rowBytes[s] != (UINT64)mm.width * lo.desc.element_bytes || rows[s] != mm.height ||
+                    fp[s].Footprint.Depth != mm.depth) {
+                    InterlockedIncrement64(&g_texMismatch);
+                    if (InterlockedIncrement(&t->logged) == 1)
+                        lh::log("texture upload: PC and console disagree on subresource %u of a %llux%u format %d texture "
+                                "(PC %llu bytes x %u rows x %u, console %u x %u bytes x %u rows x %u) - not uploaded",
+                                s, (unsigned long long)pd.Width, pd.Height, (int)pd.Format, (unsigned long long)rowBytes[s], rows[s],
+                                fp[s].Footprint.Depth, mm.width, lo.desc.element_bytes, mm.height, mm.depth);
+                    return false;
+                }
+            }
+    std::vector<uint8_t> tiled((size_t)t->tex.size);
+    if (!safe_read_bytes(tiled.data(), (const void*)t->address, tiled.size())) {
+        InterlockedIncrement64(&g_texUnreadable);
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = total;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* up = nullptr;
+    if (FAILED(g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   __uuidof(ID3D12Resource), (void**)&up)))
+        return false;
+    uint8_t* dst = nullptr;
+    if (FAILED(up->Map(0, nullptr, (void**)&dst))) {
+        up->Release();
+        return false;
+    }
+    for (UINT pl = 0; pl < planes; pl++)
+        for (UINT a = 0; a < arr; a++)
+            for (UINT m = 0; m < mips; m++) {
+                const UINT s = m + a * mips + pl * mips * arr;
+                const lh::xtex::Plane& p = t->tex.planes[pl];
+                const size_t pitch = fp[s].Footprint.RowPitch;
+                const lh::xtex::Result r = p.layout.detile(tiled.data() + p.offset, tiled.size() - (size_t)p.offset, m, a,
+                                                       dst + fp[s].Offset, (size_t)(total - fp[s].Offset), pitch, pitch * rows[s]);
+                if (r != lh::xtex::Ok) {
+                    up->Unmap(0, nullptr);
+                    up->Release();
+                    InterlockedIncrement64(&g_texMismatch);
+                    if (InterlockedIncrement(&t->logged) == 1)
+                        lh::log("texture upload: detiling subresource %u of a %llux%u format %d texture failed (%d)", s,
+                                (unsigned long long)pd.Width, pd.Height, (int)pd.Format, (int)r);
+                    return false;
+                }
+            }
+    up->Unmap(0, nullptr);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = t->real;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;  // where Lockhart leaves every resource between lists
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    L->ResourceBarrier(1, &b);
+    for (UINT s = 0; s < subs; s++) {
+        D3D12_TEXTURE_COPY_LOCATION d{}, c{};
+        d.pResource = t->real;
+        d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        d.SubresourceIndex = s;
+        c.pResource = up;
+        c.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        c.PlacedFootprint = fp[s];
+        L->CopyTextureRegion(&d, 0, 0, 0, &c, nullptr);
+    }
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    L->ResourceBarrier(1, &b);
+    keep.push_back(up);
+    InterlockedIncrement64(&g_texUploads);
+    InterlockedAdd64(&g_texUploadBytes, (LONG64)t->tex.size);
+    return true;
+}
+
+// Queue #10: the textures the lists name, uploaded where the game's memory changed - on the
+// queue, before the lists, and waited for (the upload buffers are released after).
+void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
+    if (!g_pcDevice) return;
+    std::unordered_set<void*> all;
+    for (UINT i = 0; i < n; i++) {
+        ListState* s = data<ListData>(lists[i])->state;
+        if (s) all.insert(s->textures.begin(), s->textures.end());
+    }
+    if (all.empty()) return;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* L = nullptr;
+    std::vector<ID3D12Resource*> keep;
+    std::vector<std::pair<TexUpload*, uint64_t>> done;  // textures recorded, and the hash they get
+    for (void* v : all) {
+        TexUpload* t = (TexUpload*)v;
+        if (t->gpuWritten) {
+            InterlockedIncrement64(&g_texSkippedGpu);
+            continue;
+        }
+        uint64_t h = 0;
+        bool zero = false;
+        if (!tex_sample(t, &h, &zero)) {
+            InterlockedIncrement64(&g_texUnreadable);
+            continue;
+        }
+        if (zero || h == t->hash) continue;  // nothing written yet / nothing new
+        if (!L) {
+            const D3D12_COMMAND_LIST_TYPE type = q->desc.Type;
+            if (FAILED(g_pcDevice->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), (void**)&alloc)) ||
+                FAILED(g_pcDevice->CreateCommandList(0, type, alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&L))) {
+                lh::log("texture upload: no command list for queue type %d", (int)type);
+                if (alloc) alloc->Release();
+                return;
+            }
+        }
+        AcquireSRWLockExclusive(&t->lock);
+        if (h != t->hash && tex_upload(t, L, keep)) done.push_back({t, h});
+        ReleaseSRWLockExclusive(&t->lock);
+    }
+    if (L) {
+        L->Close();
+        if (!done.empty()) {
+            ID3D12CommandList* one = L;
+            q->real->ExecuteCommandLists(1, &one);
+            ID3D12Fence* f = nullptr;
+            if (SUCCEEDED(g_pcDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&f))) {
+                q->real->Signal(f, 1);
+                if (f->GetCompletedValue() < 1) f->SetEventOnCompletion(1, nullptr);  // blocks until done
+                f->Release();
+            }
+            for (auto& d : done) d.first->hash = d.second;
+            LONG64 k = (LONG64)g_texUploads;
+            static volatile LONG64 lastLog = 0;
+            if (k - lastLog >= 64 || lastLog == 0) {
+                lastLog = k;
+                lh::log("texture upload: %lld textures uploaded (%lld MB) of %ld registered; %ld without a console layout, "
+                        "%lld unreadable, %lld disagreeing, %lld skipped as GPU-written", k, (long long)(g_texUploadBytes >> 20),
+                        (long)g_texRegistered, (long)g_texRefused, (long long)g_texUnreadable, (long long)g_texMismatch,
+                        (long long)g_texSkippedGpu);
+            }
+            report_removed("texture upload");
+        }
+        L->Release();
+        alloc->Release();
+    }
+    for (ID3D12Resource* r : keep) r->Release();
+}

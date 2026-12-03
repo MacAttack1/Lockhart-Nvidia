@@ -47,6 +47,7 @@ struct ListState {
     };
     std::vector<CbvCopy> cbvCopies;
     std::unordered_map<uint64_t, uint64_t> cbvByKey;  // record key -> ring position, this recording
+    std::unordered_set<void*> textures;  // texture_upload.h: the game textures this list's tables name
     // AllocateFromCommandAllocatorX blocks (VirtualAlloc), bump-allocated, kept across resets.
     std::vector<std::pair<uint8_t*, size_t>> blocks;
     size_t block = 0, used = 0;
@@ -90,6 +91,7 @@ HRESULT list_reset_common(void* self, void* allocator) {
     s->ops.clear();
     s->cbvCopies.clear();
     s->cbvByKey.clear();
+    s->textures.clear();
     s->pipeline = nullptr;
     s->forget_bindings();
     s->block = 0;
