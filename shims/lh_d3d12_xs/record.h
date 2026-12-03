@@ -39,7 +39,7 @@ bool recording_on() {
 enum RecCounter {
     kDraws, kDispatches, kMeshes, kClears, kCopies, kBarriers,
     kSkipNoPipeline, kSkipStandIn, kSkipRectangles, kSkipWrongKind, kSkipTopology, kSkipIndexBuffer, kSkipIndirect, kSkipDispatchX,
-    kSkipCopyX, kSkipResolve, kSkipUavClear, kSkipCopyMismatch, kDummyRootView, kTableOutside, kMirrored, kTablesMoved, kFoldClash, kCbvMade, kCbvCopied, kCbvUnreadable, kCbvOverrun, kRootCbvUnaligned, kRecCounters
+    kSkipCopyX, kSkipResolve, kSkipUavClear, kSkipCopyMismatch, kDummyRootView, kTableOutside, kMirrored, kTablesMoved, kFoldClash, kCbvMade, kCbvCopied, kCbvUnreadable, kCbvOverrun, kRootCbvUnaligned, kTablesExtended, kRecCounters
 };
 const char* kRecNames[kRecCounters] = {
     "draws", "dispatches", "mesh dispatches", "clears", "copies", "barrier sync points",
@@ -51,10 +51,11 @@ const char* kRecNames[kRecCounters] = {
     "descriptors copied into the PC heap", "tables moved below the PC heap's end", "moved tables landing on used pages",
     "table constant buffers made over the ring", "table constant buffers copied at submission",
     "table constant buffers unreadable (zeroed)", "table constant buffers that lost their ring place",
-    "root constant buffers not on 256 bytes (PC asks for 256)"};
+    "root constant buffers not on 256 bytes (PC asks for 256)", "tables read past their declared size"};
 volatile LONG64 g_rec[kRecCounters];
 void rec(RecCounter c, LONG64 n = 1) { InterlockedAdd64(&g_rec[c], n); }
 volatile LONG g_census = 0;  // census(): draws left to describe
+thread_local uint32_t t_lastTable[2];  // table_value: the last table's declared size and the size mirrored (census)
 void record_report(LONG64 presents) {
     if (!recording_on()) return;
     if (presents == 600) InterlockedExchange(&g_census, 60);   // the next 60 draws, dispatches and clears in detail
@@ -552,12 +553,26 @@ void run_cbv_copies(void* list) {
 }
 // The user-data value of a descriptor table: its byte offset in the bound heap (VIctory).
 uint32_t table_value(ListState* s, const TranslatedPipeline* tp, uint32_t slot, uint64_t handle) {
+    t_lastTable[0] = t_lastTable[1] = 0;
     const uint32_t info = slot < tp->tables.size() ? tp->tables[slot] : 0;
     HeapData* h = s->viewHeap;
     if ((info >> 30) == 1 && h && h->memory && h->gpuStart && records_ready() &&
         handle - h->gpuStart < (uint64_t)h->gameCount * h->increment) {
         const uint64_t base = (handle - h->gpuStart) / h->increment;
-        const uint32_t count = info & 0x3fffffff;
+        // The root signature's ranges give the table's size, but the console shaders read past
+        // them: a table is just memory to them, and the translations index it by byte offset (the
+        // frame's final draw declares one descriptor and reads three - a buffer, the image and its
+        // constants; the view probe saw the other two empty). So the table runs on while the game's
+        // descriptors after it hold current records, up to kTableReach more.
+        constexpr uint32_t kTableReach = 16;
+        const uint32_t declared = info & 0x3fffffff;
+        uint32_t count = declared;
+        while (count < declared + kTableReach && base + count < h->gameCount &&
+               peek_tag(h->cpuStart + (base + count) * h->increment))
+            count++;
+        if (count != declared) rec(kTablesExtended);
+        t_lastTable[0] = declared;
+        t_lastTable[1] = count;
         note_desc_page(g_pageTabled, base);
         const uint64_t limit = h->desc.NumDescriptors - 1;  // the null slot
         uint64_t pcBase = base;
@@ -703,6 +718,8 @@ void census_detail(ListState* s, bool compute, ID3D12GraphicsCommandList* L = nu
             else snprintf(where, sizeof(where), "host 0x%x p%u d%u", u.root - lh::vsh::OtherBase, u.slot, u.dword);
             const uint64_t raw = u.slot < 64 ? (u.root == lh::vsh::Table ? a.tables[u.slot] : a.views[u.slot]) : 0;
             lh::log("census:     ud[%u] = 0x%08x  (%s; game handle/address 0x%llx)", u.index, v, where, (unsigned long long)raw);
+            if (u.root == lh::vsh::Table)
+                lh::log("census:       table: %u descriptors declared by the root signature, %u mirrored", t_lastTable[0], t_lastTable[1]);
             HeapData* h = s->viewHeap;
             if (u.root == lh::vsh::Table && h && h->gpuStart && raw - h->gpuStart < (uint64_t)h->gameCount * h->increment) {
                 const uint64_t at = h->cpuStart + (raw - h->gpuStart);  // the game's descriptor bytes

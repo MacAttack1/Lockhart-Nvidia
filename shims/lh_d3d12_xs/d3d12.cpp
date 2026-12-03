@@ -1898,6 +1898,13 @@ uint32_t read_tag(uint64_t game, uint32_t* genOut) {
     *genOut = t[2];
     return t[1];
 }
+// Whether the game descriptor at `game` holds a current record tag (read_tag without its counters).
+bool peek_tag(uint64_t game) {
+    uint32_t t[4];
+    if (!safe_read_bytes(t, (const void*)game, sizeof(t))) return false;
+    return t[0] == kTagMagic && t[3] == (kTagMagic ^ t[1] ^ t[2] ^ 0x9E3779B9u) && t[1] < kRecords &&
+           (uint32_t)g_recGen[t[1]] == t[2];
+}
 void finish_record() {
     PendingRecord p = t_pending;
     if (!p.game) return;
