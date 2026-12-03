@@ -441,6 +441,65 @@ void run_texture_uploads(QueueData* q, UINT n, void* const* lists) {
 SRWLOCK g_texAtLock = SRWLOCK_INIT;
 std::map<std::string, ID3D12Resource*> g_texAt;
 volatile LONG g_texAtMade = 0;
+volatile LONG64 g_texAtBytes = 0;
+
+// Where those textures live: 256 MB heaps they are placed in one after another, at 4 KB
+// alignment where the driver allows it (small textures), 64 KB otherwise. A committed resource
+// each was a kernel allocation of at least 64 KB: entering the story the game's loader thread
+// made 40,000 of them (thread sample: inside CreateCommittedResource, 7-9 fps) and the GPU's
+// memory ran out (0x8007000E, the game asserted). Never freed, like the committed ones were.
+constexpr UINT64 kTexPoolHeap = 256ull << 20;
+SRWLOCK g_texPoolLock = SRWLOCK_INIT;
+ID3D12Heap* g_texPoolHeap = nullptr;
+UINT64 g_texPoolUsed = 0;
+volatile LONG g_texPoolHeaps = 0;
+// A PC texture for `pc` in the pool; null when it does not fit there (the caller commits one).
+ID3D12Resource* tex_pool_place(D3D12_RESOURCE_DESC pc, UINT64* bytes, HRESULT* why) {
+    *why = S_OK;
+    if (pc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return nullptr;
+    if (pc.SampleDesc.Count > 1) return nullptr;
+    pc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    D3D12_RESOURCE_ALLOCATION_INFO info = g_pcDevice->GetResourceAllocationInfo(0, 1, &pc);
+    if (info.Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+        pc.Alignment = 0;
+        info = g_pcDevice->GetResourceAllocationInfo(0, 1, &pc);
+    }
+    if (info.SizeInBytes == UINT64_MAX || !info.SizeInBytes || info.SizeInBytes > kTexPoolHeap / 4) return nullptr;
+    const UINT64 align = info.Alignment ? info.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    AcquireSRWLockExclusive(&g_texPoolLock);
+    UINT64 at = (g_texPoolUsed + align - 1) & ~(align - 1);
+    if (!g_texPoolHeap || at + info.SizeInBytes > kTexPoolHeap) {
+        D3D12_HEAP_DESC hd{};
+        hd.SizeInBytes = kTexPoolHeap;
+        hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        ID3D12Heap* heap = nullptr;
+        const HRESULT hr = g_pcDevice->CreateHeap(&hd, __uuidof(ID3D12Heap), (void**)&heap);
+        const LONG n = InterlockedIncrement(&g_texPoolHeaps);
+        lh::log("texture at address: pool heap %ld (%llu MB) -> 0x%08lX", n, (unsigned long long)(kTexPoolHeap >> 20), (unsigned long)hr);
+        if (FAILED(hr)) {
+            ReleaseSRWLockExclusive(&g_texPoolLock);
+            *why = hr;
+            return nullptr;
+        }
+        if (g_texPoolHeap) g_texPoolHeap->Release();  // the textures placed in it keep it alive
+        g_texPoolHeap = heap;
+        g_texPoolUsed = 0;
+        at = 0;
+    }
+    ID3D12Resource* r = nullptr;
+    const HRESULT hr = g_pcDevice->CreatePlacedResource(g_texPoolHeap, at, &pc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                        __uuidof(ID3D12Resource), (void**)&r);
+    if (SUCCEEDED(hr)) g_texPoolUsed = at + info.SizeInBytes;
+    ReleaseSRWLockExclusive(&g_texPoolLock);
+    if (FAILED(hr)) {
+        *why = hr;
+        return nullptr;
+    }
+    *bytes = info.SizeInBytes;
+    return r;
+}
 ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game) {
     if (!g_pcDevice || game.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || game.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN)
         return nullptr;
@@ -458,17 +517,25 @@ ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game
     pc.Flags = (D3D12_RESOURCE_FLAGS)(pc.Flags & 0x7F & ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
     host_texture_desc(pc);
     pc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    ID3D12Resource* r = nullptr;
-    const HRESULT hr = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &pc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                           __uuidof(ID3D12Resource), (void**)&r);
+    UINT64 bytes = 0;
+    HRESULT hr = S_OK;
+    ID3D12Resource* r = tex_pool_place(pc, &bytes, &hr);
+    if (!r && SUCCEEDED(hr)) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hr = g_pcDevice->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &pc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                 __uuidof(ID3D12Resource), (void**)&r);
+        if (SUCCEEDED(hr)) bytes = g_pcDevice->GetResourceAllocationInfo(0, 1, &pc).SizeInBytes;
+    }
     const LONG k = InterlockedIncrement(&g_texAtMade);
-    if (k <= 12 || (k & (k - 1)) == 0 || FAILED(hr))
-        lh::log("texture at address 0x%llx (dim %d, %llux%ux%u, mips %u, format %d, layout 0x%x): its own PC texture (%ld so far) -> 0x%08lX",
+    const LONG64 total = SUCCEEDED(hr) ? InterlockedAdd64(&g_texAtBytes, (LONG64)bytes) : (LONG64)g_texAtBytes;
+    static volatile LONG failures = 0;
+    if (k <= 12 || (k & (k - 1)) == 0 || (FAILED(hr) && InterlockedIncrement(&failures) <= 12))
+        lh::log("texture at address 0x%llx (dim %d, %llux%ux%u, mips %u, format %d, layout 0x%x): its own PC texture (%ld so far, "
+                "%lld MB of GPU memory) -> 0x%08lX",
                 (unsigned long long)address, (int)game.Dimension, (unsigned long long)game.Width, game.Height, game.DepthOrArraySize,
-                game.MipLevels, (int)game.Format, (unsigned)game.Layout, k, (unsigned long)hr);
-    if (FAILED(hr)) return nullptr;
+                game.MipLevels, (int)game.Format, (unsigned)game.Layout, k, (long long)(total >> 20), (unsigned long)hr);
+    if (FAILED(hr) || !r) return nullptr;
     tex_register(r, address, game);
     AcquireSRWLockExclusive(&g_texAtLock);
     auto ins = g_texAt.emplace(key, r);
