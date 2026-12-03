@@ -1032,6 +1032,8 @@ struct ResourceData {
     void* cpu;             // committed but not CPU-mappable on PC: the memory Map hands out
     int mappable;          // committed: 0 not asked yet, 1 PC can Map it, 2 it cannot (objects start zeroed)
     uint64_t realOffset;   // buffers in place: where the game's buffer starts inside `real` (a window)
+    bool segmented;        // a buffer over several runs of physical pages: one PC buffer per run, each in
+                           // g_gpuRanges; `real` is the first (segment_at finds the others)
 };
 void** g_resourceVt;
 SRWLOCK g_heapLock = SRWLOCK_INIT;
@@ -1051,6 +1053,31 @@ ID3D12Resource* resource_at(uint64_t xbox, uint64_t* offset) {
         if (xbox - it->first < it->second.size) {
             r = it->second.res;
             *offset = xbox - it->first + it->second.realOffset;
+        }
+    }
+    ReleaseSRWLockShared(&g_gpuLock);
+    return r;
+}
+ResourceData* res_of(void* w);
+// The PC buffer holding byte `at` of a game buffer, the offset there and the bytes left in it
+// (segmented buffers: the run's own buffer; others: `real` at its window offset).
+ID3D12Resource* segment_at(void* res, uint64_t at, uint64_t* offset, uint64_t* left) {
+    ResourceData* d = res_of(res);
+    if (!d->segmented) {
+        *offset = d->realOffset + at;
+        *left = d->real ? d->real->GetDesc().Width - *offset : 0;
+        return d->real;
+    }
+    const uint64_t a = d->xboxAddress + at;
+    ID3D12Resource* r = nullptr;
+    AcquireSRWLockShared(&g_gpuLock);
+    auto it = g_gpuRanges.upper_bound(a);
+    if (it != g_gpuRanges.begin()) {
+        --it;
+        if (a - it->first < it->second.size) {
+            r = it->second.res;
+            *offset = a - it->first + it->second.realOffset;
+            *left = it->second.size - (a - it->first);
         }
     }
     ReleaseSRWLockShared(&g_gpuLock);
@@ -1375,6 +1402,41 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
             if (k <= 12 || (k & (k - 1)) == 0) lh::log("  not in place (%ld so far): %s", k, why2);
         }
     }
+    // A buffer in physical pages that are not one run of one section (the game's 174 MB buffer of
+    // per-frame vertices and constants, at game 0x2250000 in the last runs): one PC buffer per run,
+    // each placed in its section's heap, so the game's writes reach the GPU. Addresses, root views,
+    // vertex and index buffers find the run through g_gpuRanges; views and copies through
+    // segment_at. A view or copy that crosses from one run into the next cannot be one PC view.
+    std::vector<std::pair<uint64_t, ID3D12Resource*>> segs;  // game address, PC buffer
+    if (why && pc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && section && desc->Width > contiguous) {
+        const uint64_t end = address + desc->Width;
+        for (uint64_t at = address; at < end;) {
+            HANDLE sec = nullptr;
+            uint64_t off = 0, secSize = 0, run = 0;
+            if (!xmem_lookup()((void*)at, &sec, &off, &secSize, &run) || !run || (off & 0xFFFF)) break;
+            const uint64_t len = run < end - at ? run : end - at;
+            ID3D12Heap* heap = heap_for_section(dev, sec);
+            if (!heap) break;
+            D3D12_RESOURCE_DESC sd = pc;
+            sd.Width = len;
+            ID3D12Resource* seg = nullptr;
+            if (FAILED(dev->CreatePlacedResource(heap, off, &sd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                                 (void**)&seg)))
+                break;
+            segs.push_back({at, seg});
+            at += len;
+            if (at == end) {
+                why = nullptr;
+                r = segs[0].second;
+                lh::log("  -> in game memory as %zu PC buffers, one per run of physical pages", segs.size());
+            }
+        }
+        if (why) {
+            lh::log("  runs of physical pages: %zu placed before one failed - not used", segs.size());
+            for (auto& sg : segs) sg.second->Release();
+            segs.clear();
+        }
+    }
     if (why) {
         // Fallback so start-up can continue: a separate GPU resource. The game's writes to its
         // memory do NOT reach it yet - logged loudly so it can be fixed when it matters.
@@ -1407,7 +1469,17 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->xboxAddress = address;
     d->desc = *desc;
     d->realOffset = realOffset;
+    d->segmented = !segs.empty();
     AcquireSRWLockExclusive(&g_gpuLock);
+    if (!segs.empty()) {
+        for (size_t i = 0; i < segs.size(); i++) {
+            const uint64_t len = (i + 1 < segs.size() ? segs[i + 1].first : address + desc->Width) - segs[i].first;
+            g_gpuRanges[segs[i].first] = GpuRange{len, segs[i].second->GetGPUVirtualAddress(), segs[i].second, 0};
+        }
+        ReleaseSRWLockExclusive(&g_gpuLock);
+        *out = obj;
+        return S_OK;
+    }
     // Textures have no PC GPU address (GetGPUVirtualAddress is 0 for them): their range is kept
     // for resource_at, and pc_gpu_address gives 0 inside it.
     g_gpuRanges[address] = GpuRange{desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc->Width : info.SizeInBytes,
@@ -1886,6 +1958,31 @@ bool shift_buffer_view(First& first, uint64_t offset, UINT stride, bool raw, UIN
     first += (First)(offset / bytes);
     return true;
 }
+// A buffer view of a segmented buffer (segment_at): the run it starts in becomes the view's
+// resource, its first element counted from that run, its length cut at the run's end. False: the
+// view cannot be made (its start is not a whole element into the run).
+bool segment_view(void* res, UINT64& first, UINT& num, UINT stride, bool raw, UINT format, ID3D12Resource*& rr) {
+    const UINT bytes = stride ? stride : raw ? 4 : buffer_format_bytes(format);
+    if (!bytes) return false;
+    uint64_t off = 0, left = 0;
+    ID3D12Resource* seg = segment_at(res, first * bytes, &off, &left);
+    static volatile LONG n = 0;
+    if (!seg || off % bytes || (raw && off % 16)) {
+        if (InterlockedIncrement(&n) <= 8)
+            lh::log("segmented buffer: a view at byte 0x%llx (%u-byte elements) cannot start in its run - null view",
+                    (unsigned long long)(first * bytes), bytes);
+        return false;
+    }
+    if ((uint64_t)num * bytes > left) {
+        if (InterlockedIncrement(&n) <= 8)
+            lh::log("segmented buffer: a view of %u x %u bytes at byte 0x%llx crosses into the next run - cut to %llu elements", num, bytes,
+                    (unsigned long long)(first * bytes), (unsigned long long)(left / bytes));
+        num = (UINT)(left / bytes);
+    }
+    first = off / bytes;
+    rr = seg;
+    return num > 0;
+}
 #include "present.h"
 // Right after a call that may have removed the device: if it did, say which call and with what,
 // then the full removal report. (Removals so far came from invalid Create*View calls, which
@@ -2114,7 +2211,14 @@ void WINAPI Device_CreateShaderResourceView(void* self, void* res, const D3D12_S
         if (use != &pc) { pc = *use; use = &pc; }
         fix_srv_plane(pc);
     }
-    if (rr && use && use->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && res_offset(res)) {
+    if (rr && use && use->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && lh::is_probe(res) && res_of(res)->segmented) {
+        if (use != &pc) { pc = *use; use = &pc; }
+        if (!segment_view(res, pc.Buffer.FirstElement, pc.Buffer.NumElements, pc.Buffer.StructureByteStride,
+                          (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0, (UINT)pc.Format, rr)) {
+            null_srv(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    } else if (rr && use && use->ViewDimension == D3D12_SRV_DIMENSION_BUFFER && res_offset(res)) {
         if (use != &pc) { pc = *use; use = &pc; }
         if (!shift_buffer_view(pc.Buffer.FirstElement, res_offset(res), pc.Buffer.StructureByteStride,
                                (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0, (UINT)pc.Format)) {
@@ -2158,7 +2262,14 @@ void WINAPI Device_CreateUnorderedAccessView(void* self, void* res, void* counte
         if (f != (UINT)desc->Format) { pc = *desc; pc.Format = (DXGI_FORMAT)f; use = &pc; }
     }
     ID3D12Resource* rr = res_real(res);
-    if (rr && use && use->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && res_offset(res)) {
+    if (rr && use && use->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && lh::is_probe(res) && res_of(res)->segmented) {
+        if (use != &pc) { pc = *use; use = &pc; }
+        if (!segment_view(res, pc.Buffer.FirstElement, pc.Buffer.NumElements, pc.Buffer.StructureByteStride,
+                          (pc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0, (UINT)pc.Format, rr)) {
+            null_uav(data<DeviceData>(self)->real, *use, h);
+            return;
+        }
+    } else if (rr && use && use->ViewDimension == D3D12_UAV_DIMENSION_BUFFER && res_offset(res)) {
         if (use != &pc) { pc = *use; use = &pc; }
         if (!shift_buffer_view(pc.Buffer.FirstElement, res_offset(res), pc.Buffer.StructureByteStride,
                                (pc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0, (UINT)pc.Format)) {

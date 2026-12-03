@@ -772,14 +772,28 @@ void WINAPI Rec_ClearUavFloat(void* self, uint64_t gpu, D3D12_CPU_DESCRIPTOR_HAN
 // ---- copies -----------------------------------------------------------------------------------
 void WINAPI Rec_CopyBufferRegion(void* self, void* dst, UINT64 dOff, void* src, UINT64 sOff, UINT64 n) {
     list_state(self)->copies++;
-    ID3D12Resource *d = res_real(dst), *s = res_real(src);
-    if (!d || !s || !n) return;
-    dOff += res_offset(dst);  // buffers in place: their window's offset
-    sOff += res_offset(src);
-    const UINT64 dw = d->GetDesc().Width, sw = s->GetDesc().Width;
-    if (dOff > dw || n > dw - dOff || sOff > sw || n > sw - sOff) return;  // PC rejects out-of-range copies
-    rl(self)->CopyBufferRegion(d, dOff, s, sOff, n);
-    rec(kCopies);
+    if (!res_real(dst) || !res_real(src) || !n) return;
+    // Piece by piece where a buffer is several runs of physical pages (segment_at); in one piece
+    // otherwise (buffers in place at their window's offset).
+    while (n) {
+        uint64_t da = 0, dl = 0, sa = 0, sl = 0;
+        ID3D12Resource* d = lh::is_probe(dst) ? segment_at(dst, dOff, &da, &dl) : nullptr;
+        ID3D12Resource* s = lh::is_probe(src) ? segment_at(src, sOff, &sa, &sl) : nullptr;
+        if (!d || !s) return;
+        const UINT64 dw = d->GetDesc().Width, sw = s->GetDesc().Width;
+        if (da > dw || sa > sw) return;  // PC rejects out-of-range copies
+        UINT64 part = n;
+        if (part > dl) part = dl;
+        if (part > sl) part = sl;
+        if (part > dw - da) part = dw - da;
+        if (part > sw - sa) part = sw - sa;
+        if (!part) return;
+        rl(self)->CopyBufferRegion(d, da, s, sa, part);
+        rec(kCopies);
+        n -= part;
+        dOff += part;
+        sOff += part;
+    }
 }
 void WINAPI Rec_CopyTextureRegion(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
                                   const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
@@ -792,8 +806,21 @@ void WINAPI Rec_CopyTextureRegion(void* self, const D3D12_TEXTURE_COPY_LOCATION*
     if (!d.pResource || !c.pResource) return;
     // A footprint in a buffer in place starts at the buffer's offset in its window; PC wants
     // footprint offsets on 512 bytes.
-    if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += res_offset(dst->pResource);
-    if (c.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) c.PlacedFootprint.Offset += res_offset(src->pResource);
+    // A segmented buffer (segment_at): the run the footprint starts in.
+    auto place = [](D3D12_TEXTURE_COPY_LOCATION& l, void* game) {
+        if (l.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) return;
+        if (lh::is_probe(game) && res_of(game)->segmented) {
+            uint64_t off = 0, left = 0;
+            if (ID3D12Resource* seg = segment_at(game, l.PlacedFootprint.Offset, &off, &left)) {
+                l.pResource = seg;
+                l.PlacedFootprint.Offset = off;
+            }
+        } else {
+            l.PlacedFootprint.Offset += res_offset(game);
+        }
+    };
+    place(d, dst->pResource);
+    place(c, src->pResource);
     if ((d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && d.PlacedFootprint.Offset % 512) ||
         (c.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && c.PlacedFootprint.Offset % 512)) {
         rec(kSkipCopyMismatch);
