@@ -302,9 +302,14 @@ void WINAPI Rec_IASetIndexBuffer(void* self, const D3D12_INDEX_BUFFER_VIEW* v) {
 void WINAPI Rec_IASetVertexBuffers(void* self, UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) {
     if (!v || !n || start + n > 32) return;
     D3D12_VERTEX_BUFFER_VIEW pc[32];
+    ListState* st = list_state(self);
     for (UINT i = 0; i < n; i++) {
         pc[i] = v[i];
         pc[i].BufferLocation = pc_gpu_address(v[i].BufferLocation);
+        if (start + i < 4) {
+            st->vb[start + i] = v[i];
+            st->vbPc[start + i] = pc[i].BufferLocation;
+        }
         if (!pc[i].BufferLocation) pc[i].SizeInBytes = 0;  // a null slot reads zero
     }
     rl(self)->IASetVertexBuffers(start, n, pc);
@@ -468,9 +473,53 @@ void census_detail(ListState* s, bool compute) {
     if (!tp) return;
     const RootArgs& a = compute ? s->compute : s->graphics;
     static const char* const kRoot[] = {"constants", "descriptor", "table", "imm-sampler", "res-heap", "smp-heap"};
+    for (int i = 0; i < 4; i++) {
+        const D3D12_VERTEX_BUFFER_VIEW& v = s->vb[i];
+        if (!v.BufferLocation && !v.SizeInBytes) continue;
+        float f[6] = {};
+        const bool ok = v.BufferLocation && safe_read_bytes(f, (const void*)v.BufferLocation, sizeof(f));
+        lh::log("census:   vertex buffer %d: game 0x%llx -> PC 0x%llx, %u bytes, stride %u | game floats %s %g %g %g %g %g %g", i,
+                (unsigned long long)v.BufferLocation, (unsigned long long)s->vbPc[i], v.SizeInBytes, v.StrideInBytes,
+                ok ? "" : "(unreadable)", f[0], f[1], f[2], f[3], f[4], f[5]);
+    }
     for (const StageBinding& b : tp->stages) {
         if (!b.shader) continue;
-        lh::log("census:   stage %u: %u user-data dwords, %zu root views", (unsigned)b.shader->stage, b.userDataDwords, b.views.size());
+        lh::log("census:   stage %u: %u user-data dwords, %zu root views; DXIL %zu bytes", (unsigned)b.shader->stage, b.userDataDwords,
+                b.views.size(), b.shader->dxil.size());
+        if (b.shader->stage == 4) {  // the vertex stage's inputs, from its DXIL input signature
+            const auto* d = b.shader->dxil.data();
+            const size_t n = b.shader->dxil.size();
+            size_t isg = 0, len = 0;
+            if (n >= 32 && memcmp(d, "DXBC", 4) == 0) {
+                uint32_t parts = 0;
+                memcpy(&parts, d + 28, 4);
+                for (uint32_t k = 0; k < parts && 32 + 4 * k + 4 <= n; k++) {
+                    uint32_t off = 0;
+                    memcpy(&off, d + 32 + 4 * k, 4);
+                    if (off + 8 <= n && memcmp(d + off, "ISG1", 4) == 0) {
+                        uint32_t l = 0;
+                        memcpy(&l, d + off + 4, 4);
+                        isg = off + 8;
+                        len = l;
+                    }
+                }
+            }
+            if (isg && len >= 8 && isg + len <= n) {
+                uint32_t count = 0, first = 0;
+                memcpy(&count, d + isg, 4);
+                memcpy(&first, d + isg + 4, 4);
+                std::string names;
+                for (uint32_t k = 0; k < count && k < 16 && isg + first + 32 * (k + 1) <= isg + len; k++) {
+                    uint32_t nameOff = 0, index = 0, sv = 0;
+                    const uint8_t* e = d + isg + first + 32 * k;
+                    memcpy(&nameOff, e + 4, 4);
+                    memcpy(&index, e + 8, 4);
+                    memcpy(&sv, e + 12, 4);
+                    if (nameOff < len) names += std::string(" ") + (const char*)(d + isg + nameOff) + std::to_string(index) + (sv ? "(sv)" : "");
+                }
+                lh::log("census:     vertex inputs (%u):%s", count, names.c_str());
+            }
+        }
         for (const lh::vsh::UserData& u : b.shader->userData) {
             const uint32_t v = user_word(s, tp, a, u);
             char where[48];

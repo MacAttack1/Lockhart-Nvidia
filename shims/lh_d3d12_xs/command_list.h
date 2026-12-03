@@ -32,6 +32,8 @@ struct RootArgs {
 struct ListState {
     D3D12_VIEWPORT vp0{};   // first viewport and scissor (census)
     D3D12_RECT sc0{};
+    D3D12_VERTEX_BUFFER_VIEW vb[4]{};  // the game's first vertex buffers (census)
+    uint64_t vbPc[4]{};
     void* pipeline = nullptr;
     void* graphicsRoot = nullptr;
     void* computeRoot = nullptr;
