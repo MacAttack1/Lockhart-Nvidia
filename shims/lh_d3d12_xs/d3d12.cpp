@@ -405,6 +405,8 @@ volatile LONG64 g_separateBytes = 0, g_separateCount = 0;
 extern volatile LONG64 g_texAtBytes;  // texture_upload.h
 extern volatile LONG64 g_evicted, g_evictedBytes;  // texture_upload.h
 void retire_tick(LONG64 frame);       // resource lifetimes (after the includes below)
+void tail_watch_add(uint64_t at, uint64_t len);  // the chunk-tail watch (below)
+void tail_watch(const char* phase, UINT lists, void* const* gameLists);
 IDXGIAdapter1* adapter_for_luid(LUID luid);
 // Where the time goes (logged every 150 frames from Queue_PresentX): per submission, the constant
 // buffer copies, the texture checks and uploads, the GPU's run of the lists and Lockhart's wait
@@ -738,6 +740,83 @@ bool safe_copy(uint64_t dst, uint64_t src, size_t n) {
     }
 }
 
+// ---- diagnostic: the tails of the game's 64 KB chunks ------------------------------------------
+// The game hands out its 174 MB per-frame buffer in 64 KB chunks (game+0x4e9b480) and keeps a
+// 24-byte node at the end of each { next, fence object, fence value }; the in-world crash at
+// game+0x4e9b578 is such a node found overwritten (18:10, 18:17, 18:29 runs, always at +0xffe8).
+// The chunk mappings do not change (39cc97a found no remaps). So: every submission, the tails are
+// read before the GPU runs, after it ran, and after the deferred writes; a node that was valid
+// (fence object 8-byte aligned in game memory) and changed into something else is logged with
+// the phase that changed it. A chunk the CPU hands out again in the meantime gets a new valid
+// node - not reported.
+struct TailWatch { uint64_t at, len; };
+TailWatch g_tailWatch[4];
+volatile LONG g_tailWatches = 0;
+void tail_watch_add(uint64_t at, uint64_t len) {
+    const LONG i = InterlockedIncrement(&g_tailWatches) - 1;
+    if (i >= 4) return;
+    g_tailWatch[i] = {at, len};
+    lh::log("chunk-tail watch: 0x%llx + %llu MB (LH_TAILWATCH=0 turns it off)", (unsigned long long)at,
+            (unsigned long long)(len >> 20));
+}
+bool tail_watch_on() {
+    static const bool on = [] {
+        char v[8] = {};
+        return !(GetEnvironmentVariableA("LH_TAILWATCH", v, sizeof(v)) && v[0] == '0');
+    }();
+    return on;
+}
+bool node_valid(const uint64_t* n) { return n[1] && !(n[1] & 7) && (n[1] >> 32) >= 1 && (n[1] >> 32) < 0x100 && n[2] < 0x100000000ull; }
+// Reads one tail; false if the page is gone (no C++ objects here: __try).
+bool read_tail(uint64_t at, uint64_t* n) {
+    __try {
+        memcpy(n, (const void*)at, 24);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        n[0] = n[1] = n[2] = 0;
+        return false;
+    }
+}
+thread_local std::vector<uint64_t> t_tails;  // 3 qwords per chunk, the last read
+void tail_watch(const char* phase, UINT lists, void* const* gameLists) {
+    if (!tail_watch_on() || !g_tailWatches) return;
+    std::vector<uint64_t> now;
+    const LONG w = g_tailWatches < 4 ? g_tailWatches : 4;
+    for (LONG i = 0; i < w; i++)
+        for (uint64_t c = g_tailWatch[i].at; c + 0x10000 <= g_tailWatch[i].at + g_tailWatch[i].len; c += 0x10000) {
+            uint64_t n[3] = {};
+            read_tail(c + 0x10000 - 0x18, n);  // mapped game memory (the window's pages)
+            now.insert(now.end(), n, n + 3);
+        }
+    if (phase && t_tails.size() == now.size()) {
+        static volatile LONG shown = 0;
+        size_t k = 0;
+        for (LONG i = 0; i < w; i++)
+            for (uint64_t c = g_tailWatch[i].at; c + 0x10000 <= g_tailWatch[i].at + g_tailWatch[i].len; c += 0x10000, k += 3) {
+                const uint64_t* b = &t_tails[k];
+                const uint64_t* a = &now[k];
+                if (!node_valid(b) || node_valid(a) || !memcmp(a, b, 24)) continue;
+                const LONG nth = InterlockedIncrement(&shown);
+                if (nth > 30) continue;
+                lh::log("chunk-tail watch: node at 0x%llx changed %s: {0x%llx, 0x%llx, 0x%llx} -> {0x%llx, 0x%llx, 0x%llx} "
+                        "(submission of %u lists, first %p)",
+                        (unsigned long long)(c + 0x10000 - 0x18), phase, (unsigned long long)b[0], (unsigned long long)b[1],
+                        (unsigned long long)b[2], (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
+                        lists, lists ? gameLists[0] : nullptr);
+                if (nth <= 3) {
+                    // What wrote around it: the 256 bytes before the node.
+                    const uint8_t* p = (const uint8_t*)(c + 0x10000 - 0x118);
+                    for (int o = 0; o < 0x100; o += 32) {
+                        char hex[80];
+                        for (int j = 0; j < 32; j++) snprintf(hex + j * 2, 3, "%02x", p[o + j]);
+                        lh::log("    tail-0x%03x: %s", 0x118 - o, hex);
+                    }
+                }
+            }
+    }
+    t_tails.swap(now);
+}
+
 // queue #10 ExecuteCommandLists(count, lists) - unwrap to the real PC lists
 void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists) {
     const LONG64 t0 = now_us();
@@ -750,6 +829,7 @@ void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists
     const LONG64 t1 = now_us();
     // The game textures they sample, where the game's memory of them changed (texture_upload.h).
     run_texture_uploads(q, n, lists);
+    tail_watch(nullptr, n, lists);
     const LONG64 t2 = now_us();
     q->real->ExecuteCommandLists(n, real);
     // With the game's work on the GPU (record.h), its bottom-of-pipe writes below tell it that
@@ -769,9 +849,11 @@ void WINAPI Queue_ExecuteCommandLists(void* self, UINT count, void* const* lists
             report_removed("ExecuteCommandLists (after the GPU ran the game's work)");
         }
     }
+    tail_watch("while the GPU ran the submission", n, lists);
     const LONG64 t3 = now_us();
     // The lists' bottom-of-pipe writes and memory copies, in order (command_list.h).
     for (UINT i = 0; i < n; i++) run_deferred(lists[i]);
+    tail_watch("by the submission's deferred writes/copies", n, lists);
     const LONG64 t4 = now_us();
     InterlockedAdd64(&g_time[kTimeCbv], t1 - t0);
     InterlockedAdd64(&g_time[kTimeTex], t2 - t1);
@@ -1651,6 +1733,7 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
                 why = nullptr;
                 r = segs[0].second;
                 lh::log("  -> in game memory as %zu PC buffers, one per run of physical pages", segs.size());
+                if (desc->Width >= (64ull << 20)) tail_watch_add(address, desc->Width);
             }
         }
         if (why) {
