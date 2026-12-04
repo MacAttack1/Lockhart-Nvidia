@@ -120,7 +120,7 @@ void log_last_debug_messages(int count);
 void check_removed_after(const char* what, const void* desc, size_t descSize, ID3D12Resource* r);
 bool safe_read_bytes(void* dst, const void* src, size_t n);
 std::vector<uint32_t> root_tables_of(void* wrappedRootSignature);
-ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, uint64_t* offset, const char** why);
+ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, uint64_t* offset, const char** why, bool write = false);
 bool recording_on();                                                         // record.h
 void describe_hung_op(const void* pc, char kind, UINT index);               // record.h
 void note_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* r);  // record.h
@@ -1545,6 +1545,7 @@ constexpr uint64_t kWindowMax = 64ull << 20;
 struct Window {
     ID3D12Resource* buffer;
     uint64_t size;
+    bool phys;  // over physical pages (LH_PHYS_WINDOWS)
 };
 SRWLOCK g_privLock = SRWLOCK_INIT;
 std::map<uint64_t, Window>* g_windows;  // by start address
@@ -1561,7 +1562,21 @@ uint64_t in_place_limit() {
     return mb << 20;
 }
 // The window holding [address, address + size) and the buffer's offset in it, or nullptr (why set).
-ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, uint64_t* offset, const char** why) {
+// LH_PHYS_WINDOWS: windows over physical pages (d394b3c). 0 none (as before d394b3c), 1 for reads
+// only (default: #70 views and root addresses; #71 UAVs - the GPU writing the game's pools - get
+// null views), 2 for reads and writes. The 21:20 run with 2 (then the only behaviour) went black
+// in the world and hung in compute 77e8be73 after 50 s; the 21:08 run with none got further.
+int phys_windows() {
+    static const int mode = [] {
+        char v[8] = {};
+        const int m = GetEnvironmentVariableA("LH_PHYS_WINDOWS", v, sizeof(v)) ? atoi(v) : 1;
+        lh::log("in place: windows over physical pages: %s (LH_PHYS_WINDOWS=%d)",
+                m <= 0 ? "none" : m == 1 ? "for reads only" : "for reads and writes", m);
+        return m;
+    }();
+    return mode;
+}
+ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, uint64_t* offset, const char** why, bool write) {
     if (!size) size = 1;
     AcquireSRWLockExclusive(&g_privLock);
     if (!g_windows) g_windows = new std::map<uint64_t, Window>;
@@ -1569,6 +1584,11 @@ ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, u
     while (it != g_windows->begin()) {
         --it;
         if (address - it->first + size <= it->second.size) {
+            if (it->second.phys && write && phys_windows() < 2) {
+                ReleaseSRWLockExclusive(&g_privLock);
+                *why = "writes to physical pages through a window are off (LH_PHYS_WINDOWS=2 turns them on)";
+                return nullptr;
+            }
             *offset = address - it->first;
             ID3D12Resource* w = it->second.buffer;
             ReleaseSRWLockExclusive(&g_privLock);
@@ -1587,6 +1607,8 @@ ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, u
     const uint64_t start = address & ~0xFFFFull;
     MEMORY_BASIC_INFORMATION mb{};
     if (VirtualQuery((void*)start, &mb, sizeof(mb)) && mb.State == MEM_COMMIT && mb.Type == MEM_MAPPED) {
+        if (phys_windows() <= 0 || (write && phys_windows() < 2))
+            return fail("windows over physical pages are off for this (LH_PHYS_WINDOWS)");
         // Physical pages (xmem: views of its sections) with no game resource over them: the game
         // suballocates buffers from its pools and views them by address (#70/#71). Seen on the
         // 21:08 run: 131,072 such views in 4 minutes, all null - a compute program reading its
@@ -1621,7 +1643,7 @@ ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, u
                         (unsigned long long)start, (unsigned long long)secOff, (unsigned long long)(len >> 10), (unsigned long)shr);
             return fail("the window over the physical pages could not be placed");
         }
-        (*g_windows)[start] = Window{w, len};
+        (*g_windows)[start] = Window{w, len, true};
         const LONG k = InterlockedIncrement(&g_windowCount);
         static volatile LONG made = 0;
         const LONG m = InterlockedIncrement(&made);
@@ -1685,7 +1707,7 @@ ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, u
                 (unsigned long long)((end - start) >> 10), (unsigned long)hr);
         return fail("the window buffer could not be placed");
     }
-    (*g_windows)[start] = Window{w, end - start};
+    (*g_windows)[start] = Window{w, end - start, false};
     InterlockedAdd64(&g_inPlaceBytes, (LONG64)(end - start));
     InterlockedIncrement(&g_windowCount);
     ReleaseSRWLockExclusive(&g_privLock);
@@ -3056,7 +3078,7 @@ void WINAPI Device_CreateUnorderedAccessViewAtAddress(void* self, const D3D12_RE
     ID3D12Resource* r = x->address ? resource_at(x->address, &offset) : nullptr;
     if (!r && buffer && x->address) {
         const char* why = nullptr;
-        r = window_for(g_pcDevice, x->address, rd ? rd->Width : 1, &offset, &why);
+        r = window_for(g_pcDevice, x->address, rd ? rd->Width : 1, &offset, &why, true);
         if (verbose && r) lh::log("  served by a window over the game's memory (offset 0x%llx)", (unsigned long long)offset);
     }
     if (!r || (!buffer && r->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)) {
