@@ -28,6 +28,7 @@
 #include "../../common/crashlog.h"
 #include "../../common/cpucompat.h"
 #include "../../common/gameprobe.h"
+#include "../../common/fieldwatch.h"
 #include "../../common/xboxpaths.h"
 #include "../../common/console.h"
 #pragma comment(lib, "advapi32.lib")  // the ConsoleMode registry hooks pass other keys on
@@ -1329,6 +1330,8 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         lh::install_cpu_compat();
         // Diagnostic hooks on a few game functions (see gameprobe.h for the current question).
         lh::install_game_probes();
+        // Who writes the frame allocator's fence-object field (the in-world crash; fieldwatch.h).
+        lh::install_field_watch();
         HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
         pVirtualAlloc2 = (VirtualAlloc2Fn)GetProcAddress(kb, "VirtualAlloc2");
         pMapViewOfFile3 = (MapViewOfFile3Fn)GetProcAddress(kb, "MapViewOfFile3");
