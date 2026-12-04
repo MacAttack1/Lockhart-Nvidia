@@ -489,6 +489,7 @@ void report_video_memory(LONG64 k) {
                     local.CurrentUsage > local.Budget ? " (OVER BUDGET)" : "", (unsigned long long)(shared.CurrentUsage >> 20),
                     (long long)(g_texAtBytes >> 20), (long long)g_separateCount, (long long)(g_separateBytes >> 20),
                     (long long)g_sysCopies, (long long)(g_sysCopyBytes >> 20), (long long)g_evicted, (long long)(g_evictedBytes >> 20));
+            lh::log_commit("  ");
         }
     }
 }
@@ -4665,4 +4666,43 @@ extern "C" BOOL WINAPI lh_LockhartResourceTiling(const D3D12_RESOURCE_DESC* xdes
 LH_EXPORT(lh_LockhartUpscale, "LockhartUpscale")
 extern "C" BOOL WINAPI lh_LockhartUpscale(void* gameList, void* color, void* output, UINT renderWidth, UINT renderHeight) {
     return upscale_record(gameList, color, output, renderWidth, renderHeight) ? TRUE : FALSE;
+}
+
+// For the crash logger (common/crashlog.h): what Lockhart knows about a game address - a PC
+// resource made at it (a window into the game's memory the GPU can write, or a separate copy)
+// or a texture for views at it. Locks are only tried: a crash may come while one is held.
+LH_EXPORT(lh_LockhartDescribeAddress, "LockhartDescribeAddress")
+extern "C" BOOL WINAPI lh_LockhartDescribeAddress(uint64_t at, char* out, UINT n) {
+    if (!out || !n) return FALSE;
+    out[0] = 0;
+    size_t k = 0;
+    if (TryAcquireSRWLockShared(&g_gpuLock)) {
+        auto it = g_gpuRanges.upper_bound(at);
+        if (it != g_gpuRanges.begin()) {
+            --it;
+            if (at - it->first < it->second.size) {
+                const D3D12_RESOURCE_DESC d = it->second.res ? it->second.res->GetDesc() : D3D12_RESOURCE_DESC{};
+                k += snprintf(out + k, n - k, "in a PC resource at game 0x%llx (+0x%llx of 0x%llx; dim %d, format %d, flags 0x%x%s); ",
+                              (unsigned long long)it->first, (unsigned long long)(at - it->first),
+                              (unsigned long long)it->second.size, (int)d.Dimension, (int)d.Format, (unsigned)d.Flags, "");
+            }
+        }
+        ReleaseSRWLockShared(&g_gpuLock);
+    } else {
+        k += snprintf(out + k, n - k, "(resource table busy); ");
+    }
+    if (k < n && TryAcquireSRWLockShared(&g_liveLock)) {
+        if (g_live) {
+            auto it = g_live->upper_bound(at);
+            if (it != g_live->begin()) {
+                --it;
+                if (at < it->second.end)
+                    k += snprintf(out + k, n - k, "in a live texture at game 0x%llx..0x%llx; ", (unsigned long long)it->first,
+                                  (unsigned long long)it->second.end);
+            }
+        }
+        ReleaseSRWLockShared(&g_liveLock);
+    }
+    if (!out[0]) snprintf(out, n, "nothing Lockhart made covers it");
+    return TRUE;
 }

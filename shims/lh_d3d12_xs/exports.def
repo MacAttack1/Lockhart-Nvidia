@@ -6,3 +6,4 @@ EXPORTS
     LockhartFootprints=lh_LockhartFootprints
     LockhartResourceTiling=lh_LockhartResourceTiling
     LockhartUpscale=lh_LockhartUpscale
+    LockhartDescribeAddress=lh_LockhartDescribeAddress

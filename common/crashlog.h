@@ -159,6 +159,19 @@ inline uint64_t read_u64(uint64_t at) {
     SIZE_T got = 0;
     return at && ReadProcessMemory(GetCurrentProcess(), (const void*)at, &v, 8, &got) && got == 8 ? v : 0;
 }
+// What Lockhart made over a game address (d3d12_xs!LockhartDescribeAddress), and what Windows
+// says the memory is - to tell game data overwritten through a GPU resource from anything else.
+inline void owner_of(const char* label, uint64_t at) {
+    typedef BOOL(WINAPI * DescribeFn)(uint64_t, char*, UINT);
+    static DescribeFn f = (DescribeFn)GetProcAddress(GetModuleHandleW(L"d3d12_xs.dll"), "LockhartDescribeAddress");
+    char d[400] = "d3d12_xs not loaded";
+    if (f) f(at, d, sizeof(d));
+    MEMORY_BASIC_INFORMATION mb{};
+    VirtualQuery((const void*)at, &mb, sizeof(mb));
+    log("  %s %016llx: %s | region %p+0x%llx state 0x%lx type 0x%lx protect 0x%lx", label, (unsigned long long)at, d,
+        mb.AllocationBase, (unsigned long long)(at - (uint64_t)mb.AllocationBase), (unsigned long)mb.State,
+        (unsigned long)mb.Type, (unsigned long)mb.Protect);
+}
 // Extra state for crash sites under investigation (game 1.0.2.1 addresses).
 inline void investigate(const CONTEXT& c) {
     const uint64_t game = (uint64_t)GetModuleHandleW(nullptr), rip = c.Rip - game;
@@ -200,6 +213,24 @@ inline void investigate(const CONTEXT& c) {
         dump_memory("texture entry (D r15)", entry, 0x38);
         dump_memory("texture object (D r12)", object, 0x20);
         log("  size argument of C: %llu", (unsigned long long)read_u64(c.Rsp + 0x1d0));
+    }
+    if (rip == 0x4e9b578) {
+        // game+0x4e9b530(obj, value): obj = { interface* @0 (vtable +0x40 - a fence's
+        // GetCompletedValue), int last @0xc, lock @0x10, pool index @0x28 }. Its caller
+        // game+0x4e9b480 walks a list of nodes { next @0, obj @8, value @0x10 } (r15 here) and found
+        // an obj with no interface - several threads at once on the 18:02 run, with unaligned obj
+        // pointers: the list's memory looked overwritten. Who owns that memory?
+        log("  investigating: fence-tracked object with no fence (obj rsi, list node r15)");
+        dump_memory("node (r15)", c.R15 - 0x20, 0x60);
+        dump_memory("obj (rsi)", c.Rsi - 0x20, 0x60);
+        owner_of("node", c.R15);
+        owner_of("obj", c.Rsi);
+        const uint64_t owner = read_u64(c.Rsp + 0x28);  // the caller's rdi, pushed by this frame (rbx +0x20, rdi +0x28)
+        log("  list owner (caller rdi) %016llx", (unsigned long long)owner);
+        if (owner) {
+            dump_memory("owner+0x30", owner + 0x30, 0x40);
+            owner_of("owner", owner);
+        }
     }
     if (rip == 0xb5a5f8) {
         // A shader program looked up in an effect's table was null. Show the "rage_bink" effect
@@ -257,6 +288,8 @@ inline LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* ep) {
         log("  rsi=%016llx rdi=%016llx r8 =%016llx r9 =%016llx", c.Rsi, c.Rdi, c.R8, c.R9);
         log("  rsp=%016llx rbp=%016llx", c.Rsp, c.Rbp);
         investigate(c);
+        static volatile LONG commitShown = 0;
+        if (InterlockedIncrement(&commitShown) <= 3) log_commit("  ");
         // The instructions around the fault, to disassemble from the log (the game's code is not
         // in the minidump).
         if (code != EXCEPTION_BREAKPOINT) dump_memory("code at rip-0x40", c.Rip - 0x40, 0x80);

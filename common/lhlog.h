@@ -8,6 +8,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <cstdarg>
 #include <cstdio>
 
@@ -50,6 +51,22 @@ inline void log(const char* fmt, ...) {
     ReleaseSRWLockExclusive(&lock);
     OutputDebugStringA(buf);
     OutputDebugStringA("\n");
+}
+
+// Memory the process has committed against what Windows can still commit (RAM + page file). A
+// game that runs out of commit gets null from its allocators and crashes on it.
+inline void log_commit(const char* prefix) {
+    MEMORYSTATUSEX m{sizeof(m)};
+    GlobalMemoryStatusEx(&m);
+    PROCESS_MEMORY_COUNTERS_EX pc{};
+    pc.cb = sizeof(pc);
+    K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pc, sizeof(pc));
+    log("%scommit: this process %llu MB (peak %llu MB, in RAM %llu MB); Windows can commit %llu MB more of %llu MB "
+        "(RAM free %llu of %llu MB)",
+        prefix, (unsigned long long)(pc.PrivateUsage >> 20), (unsigned long long)(pc.PeakPagefileUsage >> 20),
+        (unsigned long long)(pc.WorkingSetSize >> 20), (unsigned long long)(m.ullAvailPageFile >> 20),
+        (unsigned long long)(m.ullTotalPageFile >> 20), (unsigned long long)(m.ullAvailPhys >> 20),
+        (unsigned long long)(m.ullTotalPhys >> 20));
 }
 
 }  // namespace lh
