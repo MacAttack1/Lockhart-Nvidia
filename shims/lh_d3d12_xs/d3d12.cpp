@@ -1562,14 +1562,16 @@ uint64_t in_place_limit() {
     return mb << 20;
 }
 // The window holding [address, address + size) and the buffer's offset in it, or nullptr (why set).
-// LH_PHYS_WINDOWS: windows over physical pages (d394b3c). 0 none (as before d394b3c), 1 for reads
-// only (default: #70 views and root addresses; #71 UAVs - the GPU writing the game's pools - get
-// null views), 2 for reads and writes. The 21:20 run with 2 (then the only behaviour) went black
+// LH_PHYS_WINDOWS: windows over physical pages (d394b3c). 0 none (default again, as before
+// d394b3c), 1 for reads only (#70 views and root addresses; #71 UAVs - the GPU writing the game's
+// pools - get null views), 2 for reads and writes. With 1 (21:42 run) some 2,000 windows over
+// many sections: each window's heap is the whole 512 MB section, and RAM ran out (file reads
+// failed with error 1450, no system resources; heaps 0x8007000E; the GPU was reset). The 21:20 run with 2 (then the only behaviour) went black
 // in the world and hung in compute 77e8be73 after 50 s; the 21:08 run with none got further.
 int phys_windows() {
     static const int mode = [] {
         char v[8] = {};
-        const int m = GetEnvironmentVariableA("LH_PHYS_WINDOWS", v, sizeof(v)) ? atoi(v) : 1;
+        const int m = GetEnvironmentVariableA("LH_PHYS_WINDOWS", v, sizeof(v)) ? atoi(v) : 0;
         lh::log("in place: windows over physical pages: %s (LH_PHYS_WINDOWS=%d)",
                 m <= 0 ? "none" : m == 1 ? "for reads only" : "for reads and writes", m);
         return m;
