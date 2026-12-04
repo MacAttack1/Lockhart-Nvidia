@@ -1586,9 +1586,54 @@ ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, u
     // that run began), so ask at the 64 KB boundary the window would start at.
     const uint64_t start = address & ~0xFFFFull;
     MEMORY_BASIC_INFORMATION mb{};
-    if (!VirtualQuery((void*)start, &mb, sizeof(mb)) || mb.State != MEM_COMMIT || mb.Type != MEM_PRIVATE ||
-        (mb.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        return fail("the memory from the 64 KB boundary before it is not committed private memory");
+    if (VirtualQuery((void*)start, &mb, sizeof(mb)) && mb.State == MEM_COMMIT && mb.Type == MEM_MAPPED) {
+        // Physical pages (xmem: views of its sections) with no game resource over them: the game
+        // suballocates buffers from its pools and views them by address (#70/#71). Seen on the
+        // 21:08 run: 131,072 such views in 4 minutes, all null - a compute program reading its
+        // loop count from one ran to its caps and hung the GPU. A window here is a buffer placed
+        // in the section's heap at the pages' offset: the game's own bytes, as on the console.
+        HANDLE section = nullptr;
+        uint64_t secOff = 0, secSize = 0, run = 0;
+        if (!xmem_lookup() || !xmem_lookup()((void*)start, &section, &secOff, &secSize, &run) || !run || (secOff & 0xFFFF))
+            return fail("the memory is mapped but not one of xmem's physical pages");
+        const uint64_t need = (address + size + 0xFFFF) & ~0xFFFFull;
+        if (need - start > run) return fail("the physical pages under it are not one run of one section");
+        uint64_t len = (run & ~0xFFFFull) < kWindowMax ? (run & ~0xFFFFull) : kWindowMax;
+        if (len < need - start) len = need - start;
+        if (secOff + len > secSize) len = secSize - secOff;
+        ID3D12Heap* sheap = heap_for_section(dev, section);
+        if (!sheap) return fail("no GPU heap could be opened over the section");
+        D3D12_RESOURCE_DESC sd{};
+        sd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        sd.Width = len;
+        sd.Height = 1;
+        sd.DepthOrArraySize = 1;
+        sd.MipLevels = 1;
+        sd.SampleDesc.Count = 1;
+        sd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        sd.Flags = (D3D12_RESOURCE_FLAGS)(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        const HRESULT shr = dev->CreatePlacedResource(sheap, secOff, &sd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                                      (void**)&w);
+        if (FAILED(shr)) {
+            static volatile LONG bad = 0;
+            if (InterlockedIncrement(&bad) <= 8)
+                lh::log("in place: window over physical pages at 0x%llx (section offset 0x%llx, %llu KB) failed 0x%08lX",
+                        (unsigned long long)start, (unsigned long long)secOff, (unsigned long long)(len >> 10), (unsigned long)shr);
+            return fail("the window over the physical pages could not be placed");
+        }
+        (*g_windows)[start] = Window{w, len};
+        const LONG k = InterlockedIncrement(&g_windowCount);
+        static volatile LONG made = 0;
+        const LONG m = InterlockedIncrement(&made);
+        if (m <= 6 || (m & (m - 1)) == 0)
+            lh::log("in place: window #%ld over physical pages at 0x%llx (section offset 0x%llx, %llu KB); %ld windows in all", m,
+                    (unsigned long long)start, (unsigned long long)secOff, (unsigned long long)(len >> 10), k);
+        ReleaseSRWLockExclusive(&g_privLock);
+        *offset = address - start;
+        return w;
+    }
+    if (mb.State != MEM_COMMIT || mb.Type != MEM_PRIVATE || (mb.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return fail("the memory from the 64 KB boundary before it is neither committed private memory nor physical pages");
     const uint64_t regionEnd = (uint64_t)mb.BaseAddress + mb.RegionSize;
     const uint64_t need = (address + size + 0xFFFF) & ~0xFFFFull;
     if (need > regionEnd) return fail("the memory after it is not committed alike up to a 64 KB boundary");
