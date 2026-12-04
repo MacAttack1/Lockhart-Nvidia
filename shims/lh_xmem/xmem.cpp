@@ -96,6 +96,7 @@ struct Section {
     uint64_t pages;
     uint64_t live;               // pages handed out and not yet freed
     std::vector<uint8_t> used;   // per page: 0 never used, 1 handed out, 2 freed (holds old data)
+    std::vector<uint16_t> maps;  // per page: how many 64 KB slots show it now (diagnostic, see page_mapped)
     uint64_t next = 0;           // where the next allocation starts looking (keeps calls back to back)
 };
 // Physical pages come out of big shared "chunk" sections, carved front to back. The game often
@@ -155,10 +156,44 @@ DWORD clean_protect(DWORD p) {
 }
 DWORD view_protect(DWORD p) { return clean_protect(p); }
 
+// ---- diagnostic: physical pages whose virtual mapping changes under the GPU ------------------
+// d3d12_xs gives the GPU windows over the game's memory by physical page (section + offset, fixed
+// when the window is made). The console's GPU follows virtual addresses. So if the game maps other
+// pages at an address a window covers, or frees pages still mapped and gets them back for
+// something else, GPU writes through the window land on pages that now hold other data. On the
+// 18:14 run a game list node inside the 174 MB window at 0x25280000 was found overwritten. These
+// counts say whether any of that happens. (One page shown at two addresses on purpose -
+// CopyPageMappingsBatchX aliases - is normal and not counted.)
+volatile LONG64 g_remaps = 0, g_freedMapped = 0, g_reusedMapped = 0;
+thread_local bool t_aliasing = false;  // inside LockhartMapAlias: the GPU's tiled mappings, remapped on purpose
+void page_ref(uint64_t pfn, int delta) {
+    auto s = g_sections.find(pfn_section(pfn));
+    if (s == g_sections.end() || s->second.maps.empty()) return;
+    const uint64_t i = pfn_index(pfn);
+    if (i >= s->second.maps.size()) return;
+    uint16_t& m = s->second.maps[i];
+    if (delta > 0) { if (m < 0xFFFF) m++; }
+    else if (m) m--;
+}
+uint16_t page_mapped(uint64_t sectionKey, uint64_t idx) {
+    auto s = g_sections.find(sectionKey);
+    return s == g_sections.end() || idx >= s->second.maps.size() ? 0 : s->second.maps[idx];
+}
+// What d3d12_xs made over an address (its LockhartDescribeAddress), when it is loaded.
+void gpu_owner(uint64_t at, char* out, UINT n) {
+    typedef BOOL(WINAPI * DescribeFn)(uint64_t, char*, UINT);
+    static DescribeFn f = nullptr;
+    if (!f) f = (DescribeFn)GetProcAddress(GetModuleHandleW(L"d3d12_xs.dll"), "LockhartDescribeAddress");
+    snprintf(out, n, "-");
+    if (f) f(at, out, n);
+}
+bool milestone(LONG64 k) { return k <= 20 || (k & (k - 1)) == 0; }
+
 // Return one slot to placeholder state.
 bool slot_to_placeholder(Reservation& r, size_t i) {
     uint8_t* a = r.base + i * kPage;
     bool ok = true;
+    if (r.slots[i] == View && r.pfns.size() == r.slots.size()) page_ref(r.pfns[i], -1);
     if (r.slots[i] == View) ok = pUnmapViewOfFile2(GetCurrentProcess(), a, MEM_PRESERVE_PLACEHOLDER);
     else if (r.slots[i] == Private) ok = realVirtualFree(a, kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
     if (ok) r.slots[i] = Placeholder;
@@ -173,8 +208,17 @@ bool slot_map(Reservation& r, size_t i, uint64_t pfn) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    if (r.slots[i] != Placeholder && !slot_to_placeholder(r, i)) return false;
     uint8_t* a = r.base + i * kPage;
+    if (!t_aliasing && r.slots[i] == View && r.pfns.size() == r.slots.size() && r.pfns[i] != pfn) {
+        const LONG64 k = InterlockedIncrement64(&g_remaps);
+        if (milestone(k)) {
+            char d[300];
+            gpu_owner((uint64_t)a, d, sizeof(d));
+            lh::log("xmem: remap #%lld: %p showed PFN 0x%llx, now 0x%llx | GPU: %s", (long long)k, a,
+                    (unsigned long long)r.pfns[i], (unsigned long long)pfn, d);
+        }
+    }
+    if (r.slots[i] != Placeholder && !slot_to_placeholder(r, i)) return false;
     void* v = pMapViewOfFile3(s->second.handle, GetCurrentProcess(), a, pfn_index(pfn) * kPage, kPage,
                               MEM_REPLACE_PLACEHOLDER, view_protect(r.protect), nullptr, 0);
     if (v != a) {
@@ -184,6 +228,7 @@ bool slot_map(Reservation& r, size_t i, uint64_t pfn) {
     r.slots[i] = View;
     if (r.pfns.size() != r.slots.size()) r.pfns.assign(r.slots.size(), 0);
     r.pfns[i] = pfn;
+    page_ref(pfn, +1);
     return true;
 }
 
@@ -209,8 +254,12 @@ bool slot_commit(Reservation& r, size_t i, DWORD protect) {
 void release_reservation(Reservation& r) {
     for (size_t i = 0; i < r.slots.size(); i++) {
         uint8_t* a = r.base + i * kPage;
-        if (r.slots[i] == View) pUnmapViewOfFile2(GetCurrentProcess(), a, 0);
-        else realVirtualFree(a, 0, MEM_RELEASE);  // placeholder or private slot
+        if (r.slots[i] == View) {
+            if (r.pfns.size() == r.slots.size()) page_ref(r.pfns[i], -1);
+            pUnmapViewOfFile2(GetCurrentProcess(), a, 0);
+        } else {
+            realVirtualFree(a, 0, MEM_RELEASE);  // placeholder or private slot
+        }
     }
     uint8_t* key = r.base;  // copy: r lives inside the map node being erased
     TRACE("xmem: released reservation %p (%llu MB)", key, (unsigned long long)(r.size >> 20));
@@ -525,6 +574,7 @@ extern "C" BOOL WINAPI lh_XMemAllocatePhysicalPages(ULONGLONG flags, ULONG_PTR* 
         g_nextSection = std::max(g_nextSection, id + pagesNew);
         Section sec{h, pagesNew, 0};
         sec.used.assign(pagesNew, 0);
+        sec.maps.assign(pagesNew, 0);
         g_sections[id] = std::move(sec);
         at = 0;
     }
@@ -546,6 +596,12 @@ extern "C" BOOL WINAPI lh_XMemAllocatePhysicalPages(ULONGLONG flags, ULONG_PTR* 
         i = j;
     }
     for (uint64_t i = 0; i < n; i++) {
+        if (!sec.maps.empty() && sec.maps[at + i]) {
+            const LONG64 k = InterlockedIncrement64(&g_reusedMapped);
+            if (milestone(k))
+                lh::log("xmem: reused-while-mapped #%lld: PFN 0x%llx handed out again while still shown at %u old address(es)",
+                        (long long)k, (unsigned long long)pfn_make(id, at + i), (unsigned)sec.maps[at + i]);
+        }
         sec.used[at + i] = 1;
         pages[i] = (ULONG_PTR)pfn_make(id, at + i);
     }
@@ -567,6 +623,12 @@ extern "C" BOOL WINAPI lh_XMemFreePhysicalPages(ULONG_PTR count, ULONG_PTR* page
         if (s == g_sections.end()) continue;
         uint64_t idx = pfn_index(pages[i]);
         if (idx >= s->second.pages || s->second.used[idx] != 1) continue;  // double free: ignore
+        if (page_mapped(s->first, idx)) {
+            const LONG64 k = InterlockedIncrement64(&g_freedMapped);
+            if (milestone(k))
+                lh::log("xmem: freed-while-mapped #%lld: PFN 0x%llx is freed but still shown at %u address(es)", (long long)k,
+                        (unsigned long long)pages[i], (unsigned)page_mapped(s->first, idx));
+        }
         s->second.used[idx] = 2;
         g_physBytes -= kPage;
         // Chunks stay open for reuse (a GPU heap may also sit on them); one-off big sections go
@@ -669,6 +731,7 @@ extern "C" int WINAPI lh_LockhartMapAlias(uint64_t to, uint64_t from, uint64_t l
             pfns.push_back(src->pfns[i]);
         }
     }
+    struct Flag { Flag() { t_aliasing = true; } ~Flag() { t_aliasing = false; } } flag;
     for (uint64_t k = 0, n = 0; k < len; k += kPage, n++) {
         Reservation* dst = find_res((const void*)(to + k));
         if (!dst) return 0;
