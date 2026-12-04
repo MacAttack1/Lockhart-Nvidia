@@ -948,6 +948,51 @@ bool prepare(void* self, bool compute, bool mesh = false) {
     }
     return true;
 }
+// A GPU hang: what the hung program's first two descriptor tables (root parameters 0 and 1 -
+// the hung compute programs read their buffers through them) showed: per slot the view's game
+// address and size, the PC resource behind it and how that resource relates to the game's
+// memory, and the first bytes the CPU sees there. A program reading counts from a buffer the
+// GPU does not see as the game wrote it loops to its caps.
+const char* window_kind(uint64_t at);  // d3d12.cpp
+void describe_tables(const uint64_t* tables) {
+    for (int t = 0; t < 2; t++) {
+        const uint64_t handle = tables[t];
+        if (!handle) continue;
+        HeapData* h = nullptr;
+        AcquireSRWLockShared(&g_heapTableLock);
+        for (auto& kv : g_heapsByCpu)
+            if (kv.second->gpuStart && handle - kv.second->gpuStart < (uint64_t)kv.second->gameCount * kv.second->increment) h = kv.second;
+        ReleaseSRWLockShared(&g_heapTableLock);
+        if (!h) {
+            lh::log("      table %d: GPU handle 0x%llx is in no known heap", t, (unsigned long long)handle);
+            continue;
+        }
+        const uint64_t first = (handle - h->gpuStart) / h->increment;
+        lh::log("      table %d: heap slot %llu", t, (unsigned long long)first);
+        for (uint64_t k = 0; k < 12 && first + k < h->gameCount; k++) {
+            const uint64_t game = h->cpuStart + (first + k) * h->increment;
+            uint32_t gen = 0;
+            const uint32_t r = read_tag(game, &gen);
+            if (r == UINT32_MAX) {
+                lh::log("        +%llu: no record", (unsigned long long)k);
+                continue;
+            }
+            const uint64_t at = g_recAddr[r];
+            char res[160] = "no PC resource noted";
+            if (ID3D12Resource* pr = g_recRes[r]) {
+                const D3D12_RESOURCE_DESC d = pr->GetDesc();
+                snprintf(res, sizeof(res), "PC resource dim %d %llux%u format %d", (int)d.Dimension, (unsigned long long)d.Width, d.Height,
+                         (int)d.Format);
+            }
+            uint32_t w[8] = {};
+            const bool readable = at && safe_read_bytes(w, (const void*)at, sizeof(w));
+            lh::log("        +%llu: record %u, game 0x%llx%s, stride word 0x%x, cbv %u bytes; %s; %s; CPU sees %s%08x %08x %08x %08x "
+                    "%08x %08x %08x %08x",
+                    (unsigned long long)k, r, (unsigned long long)at, g_recEvicted[r] ? " (evicted)" : "", g_recStride[r], g_recCbv[r],
+                    res, at ? window_kind(at) : "-", readable ? "" : "(unreadable) ", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        }
+    }
+}
 // Notes a draw or dispatch the PC list now holds, for describe_hung_op.
 void log_op(void* self, ListState* s, char kind, uint32_t x, uint32_t y, uint32_t z, const char* note = nullptr) {
     if (s->dispatchLog.empty()) {
@@ -955,7 +1000,8 @@ void log_op(void* self, ListState* s, char kind, uint32_t x, uint32_t y, uint32_
         g_listByPc[rl(self)] = s;
         ReleaseSRWLockExclusive(&g_listByPcLock);
     }
-    s->dispatchLog.push_back({note ? nullptr : s->pipeline, x, y, z, kind, note});
+    const RootArgs& a = kind == 'D' ? s->compute : s->graphics;
+    s->dispatchLog.push_back({note ? nullptr : s->pipeline, x, y, z, kind, note, {a.tables[0], a.tables[1]}});
 }
 void WINAPI Rec_DrawInstanced(void* self, UINT verts, UINT inst, UINT v0, UINT i0) {
     ListState* s = list_state(self);
@@ -1024,6 +1070,7 @@ void describe_hung_op(const void* pc, char kind, UINT index) {
     else
         lh::log("    that is %s #%u of %u in the list: %u %s x %u instances, pipeline %p", what, index, total, d.x,
                 kind == 'V' ? "vertices" : "indices", d.y, d.pipeline);
+    describe_tables(d.tables);
     const TranslatedPipeline* tp = d.pipeline ? translated_pipeline(d.pipeline) : nullptr;
     if (!tp) return;
     AcquireSRWLockShared(&g_txLock);

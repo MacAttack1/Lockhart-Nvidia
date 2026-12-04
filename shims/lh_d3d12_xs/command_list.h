@@ -52,7 +52,7 @@ struct ListState {
     // list and how far it got (DRED), which says which of these ran too long (describe_hung_op).
     // kind: 'D' Dispatch, 'V' DrawInstanced, 'I' DrawIndexedInstanced; for draws x is the vertex or
     // index count and y the instances. note: set for Lockhart's own work (the FSR stand-in).
-    struct DispatchRec { void* pipeline; uint32_t x, y, z; char kind; const char* note; };
+    struct DispatchRec { void* pipeline; uint32_t x, y, z; char kind; const char* note; uint64_t tables[2]; };
     std::vector<DispatchRec> dispatchLog;
     // AllocateFromCommandAllocatorX blocks (VirtualAlloc), bump-allocated, kept across resets.
     std::vector<std::pair<uint8_t*, size_t>> blocks;

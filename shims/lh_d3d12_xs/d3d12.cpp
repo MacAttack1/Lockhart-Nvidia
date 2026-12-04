@@ -1715,6 +1715,41 @@ ID3D12Resource* window_for(ID3D12Device* dev, uint64_t address, uint64_t size, u
     return w;
 }
 
+// For hang reports (record.h describe_tables): how the GPU reaches a game address.
+const char* window_kind(uint64_t at) {
+    uint64_t off = 0;
+    if (TryAcquireSRWLockShared(&g_gpuLock)) {
+        auto it = g_gpuRanges.upper_bound(at);
+        bool in = false;
+        ID3D12Resource* r = nullptr;
+        if (it != g_gpuRanges.begin()) {
+            --it;
+            in = at - it->first < it->second.size;
+            r = it->second.res;
+        }
+        ReleaseSRWLockShared(&g_gpuLock);
+        if (in) {
+            D3D12_HEAP_PROPERTIES hp{};
+            D3D12_HEAP_FLAGS hf{};
+            const bool placed = r && SUCCEEDED(r->GetHeapProperties(&hp, &hf)) && (hf & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER);
+            return placed ? "in a game resource placed over its memory (or a window)" : "in a game resource with a SEPARATE PC copy";
+        }
+    }
+    if (TryAcquireSRWLockShared(&g_privLock)) {
+        const char* k = "in no game resource and no window";
+        if (g_windows) {
+            auto it = g_windows->upper_bound(at);
+            if (it != g_windows->begin()) {
+                --it;
+                if (at - it->first < it->second.size) k = it->second.phys ? "in a window over physical pages" : "in a window over private memory";
+            }
+        }
+        ReleaseSRWLockShared(&g_privLock);
+        (void)off;
+        return k;
+    }
+    return "(tables busy)";
+}
 HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const D3D12_RESOURCE_DESC* desc, UINT state,
                                             const D3D12_CLEAR_VALUE* clear, REFIID, void** out) {
     if (!out || !desc) return E_POINTER;
