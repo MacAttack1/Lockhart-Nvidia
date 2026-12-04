@@ -116,7 +116,7 @@ inline LONG CALLBACK dr_handler(EXCEPTION_POINTERS* ep) {
         const bool bad = !plausible(now);
         static volatile LONG all = 0, bads = 0;
         const LONG k = InterlockedIncrement(&all);
-        if ((bad && InterlockedIncrement(&bads) <= 40) || k <= 30) {
+        if ((bad && InterlockedIncrement(&bads) <= 40) || k <= 12) {
             char where[300], callers[200];
             describe_address((const void*)c->Rip, where, sizeof(where));
             game_callers(c->Rsp, callers, sizeof(callers));
@@ -148,19 +148,25 @@ inline void* alloc_hook(void* self, void* a, void* b) {
     if (i == g_seenCount && i < kSeen) {
         g_seen[g_seenCount++] = {(uint64_t)self, v};
         changed = true;
-        if (good && v && g_watchCount < 4) {
-            g_watchAt[g_watchCount] = field;
-            InterlockedIncrement(&g_watchCount);
-            arm = true;
-        }
     } else if (i < g_seenCount && g_seen[i].last != v) {
         before = g_seen[i].last;
         g_seen[i].last = v;
         changed = true;
     }
+    // Watched from the first time it holds an object (it starts out 0 and goes back to 0 between
+    // frames: the 18:56 run never armed when only the first value counted).
+    if (good && v && g_watchCount < 4) {
+        bool have = false;
+        for (LONG k = 0; k < g_watchCount; k++) have |= g_watchAt[k] == field;
+        if (!have) {
+            g_watchAt[g_watchCount] = field;
+            InterlockedIncrement(&g_watchCount);
+            arm = true;
+        }
+    }
     ReleaseSRWLockExclusive(&g_lock);
     static volatile LONG changes = 0, bads = 0;
-    if ((changed && InterlockedIncrement(&changes) <= 40) || (!good && InterlockedIncrement(&bads) <= 20)) {
+    if ((changed && InterlockedIncrement(&changes) <= 12) || (!good && InterlockedIncrement(&bads) <= 20)) {
         char callers[200];
         game_callers((uint64_t)_AddressOfReturnAddress(), callers, sizeof(callers));
         log("fieldwatch: allocator %p: [this+8] = 0x%llx%s (was 0x%llx)%s, thread %lu; game addresses on stack:%s", self,
