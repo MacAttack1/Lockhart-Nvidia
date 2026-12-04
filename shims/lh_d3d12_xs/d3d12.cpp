@@ -2878,9 +2878,9 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
     }
     uint64_t offset = 0;
     ID3D12Resource* r = resource_at(x->address, &offset);
+    const char* why = nullptr;
     if (!r && x->view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
         // Memory in no game resource: a window over the game's private memory, if it is that.
-        const char* why = nullptr;
         r = window_for(g_pcDevice, x->address, rd ? rd->Width : 1, &offset, &why);
         if (verbose && r) lh::log("  served by a window over the game's memory (offset 0x%llx)", (unsigned long long)offset);
     }
@@ -2895,7 +2895,17 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         }
     }
     if (!r) {
-        if (verbose) lh::log("  address 0x%llx is not inside any known resource - view left empty", x->address);
+        // A null view: shaders read zeros. (It returned with the slot and its record as they were -
+        // the slot's older view, which tables kept showing.) A buffer read as zeros can make a shader loop to its limit: the compute
+        // program that hung the GPU on the 18:56 and 20:46 runs (3fc92699...) loops while
+        // i < [buffer+1840] - 1, which for 0 means 4096 rounds of nested loops. Counted and logged.
+        static volatile LONG empty = 0;
+        const LONG k = InterlockedIncrement(&empty);
+        if (k <= 30 || (k & (k - 1)) == 0)
+            lh::log("  #70: address 0x%llx (%s view, %llu bytes) is in no known resource%s%s - null view (%ld so far)",
+                    (unsigned long long)x->address, x->view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ? "buffer" : "texture",
+                    rd ? (unsigned long long)rd->Width : 0ull, why ? "; no window: " : "", why ? why : "", (long)k);
+        null_srv(data<DeviceData>(self)->real, x->view, h);  // (finishes the record too: the slot's old view goes)
         return;
     }
     pending_tex(r);
