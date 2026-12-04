@@ -217,6 +217,7 @@ void forget_resources(const std::unordered_set<ID3D12Resource*>& gone) {
             g_recRes[i] = nullptr;
             g_recTex[i] = nullptr;
             views.insert(i);
+            if (g_recRebuildOk[i]) InterlockedExchange(&g_recEvicted[i], 1);  // made again when a table names it
         }
     if (!views.empty() && g_pcDevice) {
         D3D12_SHADER_RESOURCE_VIEW_DESC n{};
@@ -241,6 +242,7 @@ void forget_resources(const std::unordered_set<ID3D12Resource*>& gone) {
                 g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(h->realCpuStart + p * h->increment)},
                                                   {(SIZE_T)(g_recCpu + (uint64_t)(uint32_t)k * g_recInc)},
                                                   D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                h->made[p] = 0;  // copied again (and the record made again first) when a table names it
             }
         }
         ReleaseSRWLockShared(&g_heapTableLock);
@@ -595,12 +597,13 @@ void mirror_table(ListState* s, HeapData* h, uint64_t base, uint64_t pcBase, uin
             made[p] = 0;  // the slot shows the ring, not the record
             continue;
         }
+        if (g_recEvicted[r] == 1 && rebuild_record(r)) made[p] = 0;  // its texture was let go: made again
         note_texture(s, g_recTex[r]);  // its contents, at submission (texture_upload.h)
         if (made[p] == key) continue;
         g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)(h->realCpuStart + p * h->increment)},
                                           {(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         host_tables_set(p, g_recStride[r], g_recAddr[r]);
-        made[p] = key;
+        made[p] = g_recEvicted[r] ? 0 : key;  // a null view for now: not cached, so the view goes in once it is made again
         rec(kMirrored);
     }
 }

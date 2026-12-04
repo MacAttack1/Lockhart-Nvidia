@@ -465,10 +465,27 @@ struct LiveTex {
     ID3D12Resource* pc;
     void* game;        // the game's resource object (ResourceData*) for a placed texture, else null
     std::string key;   // g_texAt key for a texture made for views at an address
+    uint64_t pcBytes;  // its PC memory, for one made for views at an address (tex_at_sweep); else 0
+    int heap;          // the pool heap it is placed in (tex_pool_place), or -1
 };
+// Live bytes per pool heap (tex_pool_place numbers them from 1). A placed texture keeps its heap
+// alive, so a heap's memory comes back only when its last texture goes.
+volatile LONG64 g_texAtLive = 0;  // PC bytes of the textures made for views at an address still alive
+constexpr int kPoolHeapsMax = 4096;
+constexpr UINT64 kTexPoolHeap = 256ull << 20;  // tex_pool_place (below)
+volatile LONG g_texPoolHeaps = 0;
+volatile LONG64 g_poolLive[kPoolHeapsMax];
+void live_drop(const LiveTex& l) {
+    InterlockedAdd64(&g_texAtLive, -(LONG64)l.pcBytes);
+    if (l.heap > 0 && l.heap < kPoolHeapsMax) InterlockedAdd64(&g_poolLive[l.heap], -(LONG64)l.pcBytes);
+}
 SRWLOCK g_liveLock = SRWLOCK_INIT;
-std::map<uint64_t, LiveTex>* g_live;  // by start address; starts are unique (one live texture each)
+// By start address. Several at one start are kept (a texture of another size made over the same
+// memory): each is let go on its own.
+std::multimap<uint64_t, LiveTex>* g_live;
 volatile LONG64 g_evicted = 0, g_evictedBytes = 0;
+volatile LONG64 g_swept = 0, g_sweptBytes = 0;
+LONG64 tex_at_live_bytes() { return g_texAtLive; }
 constexpr uint64_t kLiveReach = 256ull << 20;  // no texture's console memory is larger
 void retire_pc_resource(ID3D12Resource* r, uint64_t gameAddress, void* gameObject);  // d3d12.cpp
 void tex_at_forget(const std::string& key, ID3D12Resource* r);                       // below
@@ -478,7 +495,7 @@ void evict_overlapping(uint64_t at, uint64_t end) {
     const LONG64 frame = g_presents + 1;
     std::vector<LiveTex> gone;
     AcquireSRWLockExclusive(&g_liveLock);
-    if (!g_live) g_live = new std::map<uint64_t, LiveTex>;
+    if (!g_live) g_live = new std::multimap<uint64_t, LiveTex>;
     auto it = g_live->lower_bound(at >= kLiveReach ? at - kLiveReach : 0);
     while (it != g_live->end() && it->first < end) {
         LiveTex& l = it->second;
@@ -486,6 +503,7 @@ void evict_overlapping(uint64_t at, uint64_t end) {
         const bool dead = l.t && l.t->dead;
         const bool inUse = l.t && l.t->namedAt + 8 >= frame;
         if (dead) {
+            live_drop(l);
             it = g_live->erase(it);
             continue;
         }
@@ -498,20 +516,114 @@ void evict_overlapping(uint64_t at, uint64_t end) {
     }
     ReleaseSRWLockExclusive(&g_liveLock);
     for (LiveTex& l : gone) {
+        live_drop(l);
         InterlockedIncrement64(&g_evicted);
         InterlockedAdd64(&g_evictedBytes, (LONG64)(l.end - (l.t ? l.t->address : l.end)));
         if (!l.key.empty()) tex_at_forget(l.key, l.pc);
         retire_pc_resource(l.pc, l.t ? l.t->address : 0, l.game);
     }
 }
-void live_add(uint64_t at, TexUpload* t, ID3D12Resource* pc, void* game, const std::string& key) {
+void live_add(uint64_t at, TexUpload* t, ID3D12Resource* pc, void* game, const std::string& key, uint64_t pcBytes, int heap) {
     if (!t || !t->tex.size) return;
     t->namedAt = g_presents + 1;  // a new texture counts as in use for its first frames
+    if (key.empty()) pcBytes = 0, heap = -1;
     AcquireSRWLockExclusive(&g_liveLock);
-    if (!g_live) g_live = new std::map<uint64_t, LiveTex>;
-    auto& slot = (*g_live)[at];  // one entry per start: a newer texture at the same start takes the slot
-    slot = LiveTex{at + t->tex.size, t, pc, game, key};
+    if (!g_live) g_live = new std::multimap<uint64_t, LiveTex>;
+    g_live->emplace(at, LiveTex{at + t->tex.size, t, pc, game, key, pcBytes, heap});
     ReleaseSRWLockExclusive(&g_liveLock);
+    InterlockedAdd64(&g_texAtLive, (LONG64)pcBytes);
+    if (heap > 0 && heap < kPoolHeapsMax) InterlockedAdd64(&g_poolLive[heap], (LONG64)pcBytes);
+}
+// ---- textures the GPU has not used for a while ---------------------------------------------------
+// The 19:02 run made 47,900 textures for views at an address (7 GB) and kept every one: once the
+// GPU's memory was full they went to system memory, RAM ran out (24.7 GB, 614 MB free) and the
+// GPU was reset. Every crash in the world so far came as RAM ran out. These textures are copies:
+// the game's memory still holds what they hold. So past a budget, the ones no submission named in
+// the last second are let go, least recently named first; their views turn into null views and
+// are made again (texture and view, rebuild_record) the next time a table names them.
+// Budget: LH_TEXAT_MB (default 1536 MB), halved below 3 GB of free RAM and quartered below 1.5 GB.
+uint64_t tex_at_budget() {
+    static const uint64_t base = [] {
+        char v[16] = {};
+        uint64_t mb = GetEnvironmentVariableA("LH_TEXAT_MB", v, sizeof(v)) ? strtoull(v, nullptr, 10) : 0;
+        if (!mb) mb = 1536;
+        lh::log("textures: made for views at an address are kept to %llu MB (LH_TEXAT_MB), less when RAM runs low",
+                (unsigned long long)mb);
+        return mb << 20;
+    }();
+    MEMORYSTATUSEX m{sizeof(m)};
+    GlobalMemoryStatusEx(&m);
+    if (m.ullAvailPhys < (1536ull << 20)) return base / 4;
+    if (m.ullAvailPhys < (3ull << 30)) return base / 2;
+    return base;
+}
+void tex_at_sweep() {
+    static volatile LONG64 lastSweep = 0;
+    const LONG64 frame = g_presents + 1;
+    if (frame - lastSweep < 30) return;  // twice a second at 60, once at 30
+    lastSweep = frame;
+    const uint64_t budget = tex_at_budget();
+    // Heaps still held (each 256 MB) against what lives in them: a sweep also runs when much of
+    // the heaps' memory holds nothing live (the compaction below).
+    uint64_t held = 0;
+    for (int h = 1; h <= g_texPoolHeaps && h < kPoolHeapsMax; h++)
+        if (g_poolLive[h] > 0 || h == g_texPoolHeaps) held += kTexPoolHeap;
+    if ((uint64_t)g_texAtLive <= budget && held <= (uint64_t)g_texAtLive * 2 + (512ull << 20)) return;
+    const uint64_t goal = budget - budget / 8;
+    std::vector<LiveTex> gone;
+    AcquireSRWLockExclusive(&g_liveLock);
+    if (g_live) {
+        std::vector<std::pair<LONG64, std::multimap<uint64_t, LiveTex>::iterator>> old;
+        for (auto it = g_live->begin(); it != g_live->end(); ++it)
+            if (!it->second.key.empty() && it->second.t && it->second.t->namedAt + 30 < frame)
+                old.push_back({it->second.t->namedAt, it});
+        std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        uint64_t live = (uint64_t)g_texAtLive;
+        for (auto& o : old) {
+            if (live <= goal) break;
+            live -= o.second->second.pcBytes;
+            gone.push_back(std::move(o.second->second));
+            g_live->erase(o.second);
+        }
+        // A pool heap is held by its last textures: one older heap at most a quarter used gives
+        // up the rest of them, used or not (at most 64 MB a sweep), so its 256 MB come back. Those
+        // in use are made again at once, in the newest heap (a null view for a draw or two).
+        const LONG cur = g_texPoolHeaps;
+        int pick = -1;
+        for (int h = 1; h < cur && h < kPoolHeapsMax; h++)
+            if (g_poolLive[h] > 0 && (uint64_t)g_poolLive[h] <= kTexPoolHeap / 4 &&
+                (pick < 0 || g_poolLive[h] < g_poolLive[pick]))
+                pick = h;
+        if (pick > 0) {
+            uint64_t moved = 0;
+            for (auto it = g_live->begin(); it != g_live->end() && moved < (64ull << 20);) {
+                if (it->second.heap == pick && !it->second.key.empty()) {
+                    moved += it->second.pcBytes;
+                    gone.push_back(std::move(it->second));
+                    it = g_live->erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_liveLock);
+    uint64_t bytes = 0;
+    for (LiveTex& l : gone) {
+        bytes += l.pcBytes;
+        live_drop(l);
+        tex_at_forget(l.key, l.pc);
+        retire_pc_resource(l.pc, l.t ? l.t->address : 0, nullptr);
+    }
+    InterlockedAdd64(&g_swept, (LONG64)gone.size());
+    InterlockedAdd64(&g_sweptBytes, (LONG64)bytes);
+    static volatile LONG shown = 0;
+    if (!gone.empty() && (InterlockedIncrement(&shown) <= 10 || shown % 50 == 0))
+        lh::log("textures: let go of %zu not used for a while or moved out of a mostly empty heap (%llu MB); %lld MB still "
+                "made for views at an address (budget %llu MB) in %llu MB of pool heaps; %lld let go so far, %lld views made "
+                "again",
+                gone.size(), (unsigned long long)(bytes >> 20), (long long)(g_texAtLive >> 20),
+                (unsigned long long)(budget >> 20), (unsigned long long)(held >> 20), (long long)g_swept, (long long)g_rebuilt);
 }
 uint64_t console_bytes(const D3D12_RESOURCE_DESC& game) {
     lh::xtex::Texture x;
@@ -532,14 +644,13 @@ volatile LONG64 g_texAtBytes = 0;
 // each was a kernel allocation of at least 64 KB: entering the story the game's loader thread
 // made 40,000 of them (thread sample: inside CreateCommittedResource, 7-9 fps) and the GPU's
 // memory ran out (0x8007000E, the game asserted). Never freed, like the committed ones were.
-constexpr UINT64 kTexPoolHeap = 256ull << 20;
 SRWLOCK g_texPoolLock = SRWLOCK_INIT;
 ID3D12Heap* g_texPoolHeap = nullptr;
 UINT64 g_texPoolUsed = 0;
-volatile LONG g_texPoolHeaps = 0;
 // A PC texture for `pc` in the pool; null when it does not fit there (the caller commits one).
-ID3D12Resource* tex_pool_place(D3D12_RESOURCE_DESC pc, UINT64* bytes, HRESULT* why) {
+ID3D12Resource* tex_pool_place(D3D12_RESOURCE_DESC pc, UINT64* bytes, HRESULT* why, int* heapId) {
     *why = S_OK;
+    *heapId = -1;
     if (pc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return nullptr;
     if (pc.SampleDesc.Count > 1) return nullptr;
     pc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
@@ -577,7 +688,10 @@ ID3D12Resource* tex_pool_place(D3D12_RESOURCE_DESC pc, UINT64* bytes, HRESULT* w
     ID3D12Resource* r = nullptr;
     const HRESULT hr = g_pcDevice->CreatePlacedResource(g_texPoolHeap, at, &pc, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                         __uuidof(ID3D12Resource), (void**)&r);
-    if (SUCCEEDED(hr)) g_texPoolUsed = at + info.SizeInBytes;
+    if (SUCCEEDED(hr)) {
+        g_texPoolUsed = at + info.SizeInBytes;
+        *heapId = g_texPoolHeaps;  // the heap just used is the newest
+    }
     ReleaseSRWLockExclusive(&g_texPoolLock);
     if (FAILED(hr)) {
         *why = hr;
@@ -606,7 +720,8 @@ ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game
     pc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     UINT64 bytes = 0;
     HRESULT hr = S_OK;
-    ID3D12Resource* r = tex_pool_place(pc, &bytes, &hr);
+    int heapId = -1;
+    ID3D12Resource* r = tex_pool_place(pc, &bytes, &hr, &heapId);
     if (!r && SUCCEEDED(hr)) {
         const bool gpuOnly = (pc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0;
@@ -635,7 +750,7 @@ ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game
         tex_retire(mine);  // registered above: no upload may go into it
         mine->Release();
     } else {
-        live_add(address, tex_of(r), r, nullptr, key);
+        live_add(address, tex_of(r), r, nullptr, key, bytes, heapId);
     }
     return r;
 }

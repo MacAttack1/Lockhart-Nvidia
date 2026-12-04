@@ -405,6 +405,8 @@ volatile LONG64 g_separateBytes = 0, g_separateCount = 0;
 extern volatile LONG64 g_texAtBytes;  // texture_upload.h
 extern volatile LONG64 g_evicted, g_evictedBytes;  // texture_upload.h
 void retire_tick(LONG64 frame);       // resource lifetimes (after the includes below)
+void tex_at_sweep();             // texture_upload.h
+LONG64 tex_at_live_bytes();      // texture_upload.h
 void tail_watch_add(uint64_t at, uint64_t len);  // the chunk-tail watch (below)
 void tail_watch(const char* phase, UINT lists, void* const* gameLists);
 IDXGIAdapter1* adapter_for_luid(LUID luid);
@@ -489,7 +491,7 @@ void report_video_memory(LONG64 k) {
                     "room on the GPU: %lld (%lld MB); let go when their memory held another texture: %lld (%lld MB)",
                     (unsigned long long)(local.CurrentUsage >> 20), (unsigned long long)(local.Budget >> 20),
                     local.CurrentUsage > local.Budget ? " (OVER BUDGET)" : "", (unsigned long long)(shared.CurrentUsage >> 20),
-                    (long long)(g_texAtBytes >> 20), (long long)g_separateCount, (long long)(g_separateBytes >> 20),
+                    (long long)(tex_at_live_bytes() >> 20), (long long)g_separateCount, (long long)(g_separateBytes >> 20),
                     (long long)g_sysCopies, (long long)(g_sysCopyBytes >> 20), (long long)g_evicted, (long long)(g_evictedBytes >> 20));
             lh::log_commit("  ");
         }
@@ -525,6 +527,7 @@ HRESULT WINAPI Queue_PresentX(void* self, UINT planes, const void* params, const
     if (n) present_frame(data<QueueData>(self)->real, data<QueueData>(self)->desc, planeRes, planeRects, n);
     view_probe_report();  // view_probe.h: once, after the probed lists ran
     retire_tick(k);       // resources the game let go two frames ago
+    tex_at_sweep();       // textures made for views at an address the GPU has not used for a while (texture_upload.h)
     if (k % 150 == 0) {
         // Frame time and Lockhart's share of it, since the last report (g_time).
         static LONG64 lastAt = 0;
@@ -562,7 +565,7 @@ ID3D12Resource* tex_at_address(uint64_t address, const D3D12_RESOURCE_DESC& game
 struct TexUpload;
 TexUpload* tex_of(ID3D12Resource* r);                                                   // texture_upload.h
 void evict_overlapping(uint64_t at, uint64_t end);                                      // texture_upload.h
-void live_add(uint64_t at, TexUpload* t, ID3D12Resource* pc, void* game, const std::string& key);  // texture_upload.h
+void live_add(uint64_t at, TexUpload* t, ID3D12Resource* pc, void* game, const std::string& key, uint64_t pcBytes, int heap);  // texture_upload.h
 uint64_t console_bytes(const D3D12_RESOURCE_DESC& game);                                // texture_upload.h
 // #35 ExecuteCommandLists2X(count, lists, token, flags)
 void WINAPI Queue_ExecuteCommandLists2X(void* self, UINT count, void* const* lists, uint64_t, UINT) {
@@ -752,17 +755,19 @@ bool safe_copy(uint64_t dst, uint64_t src, size_t n) {
 struct TailWatch { uint64_t at, len; };
 TailWatch g_tailWatch[4];
 volatile LONG g_tailWatches = 0;
+bool tail_watch_on();
 void tail_watch_add(uint64_t at, uint64_t len) {
     const LONG i = InterlockedIncrement(&g_tailWatches) - 1;
     if (i >= 4) return;
     g_tailWatch[i] = {at, len};
-    lh::log("chunk-tail watch: 0x%llx + %llu MB (LH_TAILWATCH=0 turns it off)", (unsigned long long)at,
+    if (!tail_watch_on()) return;
+    lh::log("chunk-tail watch: 0x%llx + %llu MB (LH_TAILWATCH=1)", (unsigned long long)at,
             (unsigned long long)(len >> 20));
 }
-bool tail_watch_on() {
+bool tail_watch_on() {  // off by default: its test of a valid node let vertex data through (18:38 run)
     static const bool on = [] {
         char v[8] = {};
-        return !(GetEnvironmentVariableA("LH_TAILWATCH", v, sizeof(v)) && v[0] == '0');
+        return GetEnvironmentVariableA("LH_TAILWATCH", v, sizeof(v)) && v[0] == '1';
     }();
     return on;
 }
@@ -1786,7 +1791,7 @@ HRESULT WINAPI Device_CreatePlacedResourceX(void* self, uint64_t address, const 
     d->desc = *desc;
     d->realOffset = realOffset;
     d->segmented = !segs.empty();
-    if (separateTexture) live_add(address, tex_of(r), r, obj, std::string());
+    if (separateTexture) live_add(address, tex_of(r), r, obj, std::string(), 0, -1);
     if (!segs.empty()) {
         d->segCount = (UINT)segs.size();
         d->segs = new ID3D12Resource*[segs.size()];
@@ -2010,6 +2015,19 @@ struct PendingRecord {
     uint32_t cbv;      // a constant buffer view: its size in bytes (pending_cbv); 0 otherwise
     void* tex;         // a view of a game texture: its TexUpload (pending_tex)
     ID3D12Resource* res;  // the PC resource a texture view shows (pending_tex; census)
+    bool rebuildOk;       // a view of a texture made for views at an address: can be made again (pending_rebuild)
+    D3D12_RESOURCE_DESC rebuildRd;
+    D3D12_SHADER_RESOURCE_VIEW_DESC rebuildView;
+    uint64_t rebuildAt;
+};
+// Views of textures made for views at an address (#70) can be made again: such a texture is let go
+// when the GPU has not used it for a while (texture_upload.h tex_at_sweep), and its records are
+// marked evicted; the next table that names one makes the texture and the view afresh
+// (rebuild_record) from what the game asked for, kept here.
+struct RecRebuild {
+    D3D12_RESOURCE_DESC rd;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view;
+    uint64_t address;
 };
 thread_local PendingRecord t_pending;
 uint32_t g_recStride[kRecords];
@@ -2017,6 +2035,10 @@ uint64_t g_recAddr[kRecords];
 uint32_t g_recCbv[kRecords];  // constant buffer views: bytes from g_recAddr (record.h makes them per table)
 void* g_recTex[kRecords];     // views of game textures: their TexUpload (texture_upload.h)
 uint64_t g_recSlot[kRecords];  // the PC heap slot the record was first copied to (finish_record), or 0
+RecRebuild g_recRebuild[kRecords];
+volatile LONG g_recRebuildOk[kRecords];  // g_recRebuild[r] holds the view
+volatile LONG g_recEvicted[kRecords];    // 1: its texture was let go (make again when named); 2: being made again
+volatile LONG64 g_rebuilt = 0, g_rebuildFailed = 0;
 uint64_t g_recGame[kRecords];  // the game descriptor that slot shows (its tag says whether it still does)
 ID3D12Resource* g_recRes[kRecords];  // views of textures: the PC resource (census)
 
@@ -2096,6 +2118,13 @@ void pending_cbv(uint32_t bytes) {
 }
 struct TexUpload;
 TexUpload* tex_of(ID3D12Resource* r);  // texture_upload.h
+void pending_rebuild(const D3D12_RESOURCE_DESC& rd, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, uint64_t at) {
+    if (!t_pending.game) return;
+    t_pending.rebuildOk = true;
+    t_pending.rebuildRd = rd;
+    t_pending.rebuildView = view;
+    t_pending.rebuildAt = at;
+}
 void pending_tex(ID3D12Resource* r) {
     if (!t_pending.game || !r) return;
     t_pending.tex = tex_of(r);
@@ -2162,6 +2191,7 @@ bool begin_record(uint64_t game, D3D12_CPU_DESCRIPTOR_HANDLE& real) {
     t_pending.cbv = 0;
     t_pending.tex = nullptr;
     t_pending.res = nullptr;
+    t_pending.rebuildOk = false;
     t_pending.realOk = idx < h->desc.NumDescriptors;
     t_pending.realSlot.ptr = (SIZE_T)(h->realCpuStart + idx * h->increment);
     real.ptr = (SIZE_T)(g_recCpu + (uint64_t)r * g_recInc);
@@ -2219,6 +2249,9 @@ void finish_record() {
     g_recRes[p.r] = p.res;
     g_recSlot[p.r] = p.realOk ? (uint64_t)p.realSlot.ptr : 0;
     g_recGame[p.r] = p.game;
+    if (p.rebuildOk) g_recRebuild[p.r] = RecRebuild{p.rebuildRd, p.rebuildView, p.rebuildAt};
+    g_recRebuildOk[p.r] = p.rebuildOk ? 1 : 0;
+    g_recEvicted[p.r] = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)p.r * g_recInc)};
     if (p.realOk) {
         g_pcDevice->CopyDescriptorsSimple(1, p.realSlot, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2858,6 +2891,7 @@ void WINAPI Device_CreateShaderResourceViewAtAddress(void* self, const D3D12_RES
         if (ID3D12Resource* own = tex_at_address(x->address, *rd)) {
             r = own;
             offset = 0;
+            pending_rebuild(*rd, x->view, x->address);
         }
     }
     if (!r) {
@@ -3638,6 +3672,47 @@ std::vector<uint8_t>* pc_container(const uint8_t* src, size_t size) {
 
 #include "translated_host.h"
 #include "texture_upload.h"
+// record.h mirror_table: a table names record `r` whose texture was let go (g_recEvicted). The
+// texture is made again from the game's memory (tex_at_address: a new PC texture, uploaded at
+// this list's submission like any new one) and the view with it, as #70 made it. False if it
+// could not be made now (then the record stays a null view and is tried at the next table).
+bool rebuild_record(uint32_t r) {
+    if (r >= kRecords || InterlockedCompareExchange(&g_recEvicted[r], 2, 1) != 1) return false;
+    const RecRebuild spec = g_recRebuild[r];
+    ID3D12Resource* t = g_recRebuildOk[r] ? tex_at_address(spec.address, spec.rd) : nullptr;
+    const D3D12_CPU_DESCRIPTOR_HANDLE rec{(SIZE_T)(g_recCpu + (uint64_t)r * g_recInc)};
+    bool made = false;
+    if (t) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v = spec.view;
+        v.Format = (DXGI_FORMAT)host_view_format(t, (UINT)v.Format, 'S');
+        fix_srv_plane(v);
+        const D3D12_RESOURCE_DESC have = t->GetDesc();
+        if (view_dimension_fits(have, (UINT)v.ViewDimension, false)) {
+            clamp_srv_mips(have, v);
+            if (!srv_problem(have, v)) {
+                g_pcDevice->CreateShaderResourceView(t, &v, rec);
+                made = true;
+            }
+        }
+    }
+    if (!made) {
+        InterlockedIncrement64(&g_rebuildFailed);
+        InterlockedExchange(&g_recEvicted[r], 1);  // tried again when next named
+        return false;
+    }
+    g_recRes[r] = t;
+    g_recTex[r] = tex_of(t);
+    // The game's own heap slot (shaders that index the heap directly read it), if it still shows r.
+    uint32_t gen = 0;
+    if (g_recSlot[r] && g_recGame[r] && read_tag(g_recGame[r], &gen) == r)
+        g_pcDevice->CopyDescriptorsSimple(1, {(SIZE_T)g_recSlot[r]}, rec, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    InterlockedExchange(&g_recEvicted[r], 0);
+    const LONG64 k = InterlockedIncrement64(&g_rebuilt);
+    if (k <= 5 || (k & (k - 1)) == 0)
+        lh::log("textures: %lld views made again after their texture was let go (%lld could not be, for now)", (long long)k,
+                (long long)g_rebuildFailed);
+    return true;
+}
 void view_probe(ListState* s, ID3D12GraphicsCommandList* L, uint32_t first, const uint32_t k[3], const char* what);  // view_probe.h
 #include "record.h"
 #include "rect_gs_compile.h"

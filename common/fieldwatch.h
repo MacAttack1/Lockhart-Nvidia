@@ -5,7 +5,8 @@
 // 18:29 and 18:38 runs every bad node read {0, 0x900000000, 0x56}: the nodes were made while
 // [this+8] held 0x900000000, so the field itself went bad (or `this` pointed somewhere else).
 //
-// Two parts, on by default (LH_FIELDWATCH=0 turns both off):
+// Two parts, off by default since the 19:02 run (it saw only the game's own, valid writes and
+// costs a trap per write); LH_FIELDWATCH=1 turns both on:
 //   1. A hook on game+0x4e9b480 that keeps, per `this`, the last [this+8] seen; a change is
 //      logged (first 40), and a value that is not a plausible object pointer is logged with the
 //      calling code every time (first 20) - when and from where the field went bad.
@@ -191,7 +192,7 @@ inline void install_field_watch() {
     static volatile LONG once = 0;
     if (InterlockedExchange(&once, 1)) return;
     char v[8] = {};
-    if (GetEnvironmentVariableA("LH_FIELDWATCH", v, sizeof(v)) && v[0] == '0') return;
+    if (!GetEnvironmentVariableA("LH_FIELDWATCH", v, sizeof(v)) || v[0] != '1') return;
     g_image = (uint8_t*)GetModuleHandleW(nullptr);
     auto nt = (IMAGE_NT_HEADERS64*)(g_image + ((IMAGE_DOS_HEADER*)g_image)->e_lfanew);
     const size_t imageSize = nt->OptionalHeader.SizeOfImage;
@@ -224,7 +225,7 @@ inline void install_field_watch() {
         return;
     }
     AddVectoredExceptionHandler(1, dr_handler);
-    log("fieldwatch: frame allocator hooked at game+0x%x (LH_FIELDWATCH=0 turns it off)", kAllocRva);
+    log("fieldwatch: frame allocator hooked at game+0x%x (LH_FIELDWATCH=1)", kAllocRva);
 }
 
 }  // namespace lh
